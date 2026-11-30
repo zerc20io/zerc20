@@ -326,6 +326,10 @@ export interface Operation {
   readonly retrying: { message: string; code: ErrorCode | undefined; since: Date } | null;
   /** The transactions it sent so far: a deposit's, a payment's one, a consolidation's one per round. */
   readonly txHashes: Hex[];
+  /** The fees it has paid so far, in its token: a send's or withdrawal's once in a block, a consolidation's for each
+   * merge in a block. A consolidation that fails after a merge keeps what its merges paid, so a failed one is not
+   * always 0. A deposit pays none: its gas is its sender's. */
+  readonly feesPaid: bigint;
   /** How far a send, withdrawal or consolidation round has come, for an app to show; null for a deposit, or between
    * rounds. It moves during a sync: read it while one runs. */
   readonly stage: Step['stage'] | MergeStep['stage'] | null;
@@ -1167,6 +1171,9 @@ export class Wallet {
       get txHashes() {
         return op.kind === 'deposit' ? (op.data.txHash ? [op.data.txHash] : []) : (op.data.txHashes ?? []);
       },
+      get feesPaid() {
+        return op.kind === 'deposit' ? 0n : feesOf(op);
+      },
       get stage() {
         return op.kind === 'deposit' ? null : (op.data.step?.stage ?? null);
       },
@@ -1700,6 +1707,9 @@ export class Wallet {
    * no private key, so it can prove only the merge this wallet signed. More
    * take another merge, once a proved root is over the first one's note; `fees({ kind: 'consolidate' })` tells how
    * many. A lone deposit becomes a note. A payment that fails with `needs-consolidation` goes through after this.
+   * What is merged is what is spendable as the first merge begins: a note or deposit spendable only later stays as it
+   * is, for the next consolidation. Where the merges left would cost more than `maxFee`, it fails before the next one,
+   * so one begun with more than was quoted for pays nothing.
    *
    * With `coins` (ids from `coins()`, notes and deposits), only those are merged, into one note, and nothing else is
    * touched; one still settling is waited for. `maxFee` caps the fees of every merge together,

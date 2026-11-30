@@ -135,6 +135,11 @@ export interface SpendData {
   paid: bigint;
   /** A consolidation of only these notes and deposits (commitment indices). */
   chosen?: number[];
+  /** What a consolidation of no chosen ones merges: the notes and deposits spendable as its first merge is planned, kept
+   * while it has merges left to plan. One spendable only later is left to the next consolidation: it would take a merge
+   * more, past a `maxFee` quoted without it, and fail a consolidation that merged all it began with. By commitment
+   * index, as the chosen ones are: one a reorg moves is left to the next consolidation too. */
+  held?: number[];
   /** The notes to self its steps made (a payment's change, a consolidation's merged notes), by salt. */
   changes?: Hex[];
   /** The transactions relayed for it. */
@@ -257,11 +262,18 @@ export function roundsToMerge(all: Coin[]): number {
   return 1 + Math.ceil(Math.max(0, n - MAX_MERGE_INPUTS) / (MAX_MERGE_INPUTS - 1));
 }
 
-/** What a consolidation merges: everything, or only the chosen notes and deposits (by commitment index) and the
- * notes its earlier rounds made of them. */
-export function mergePool(all: Coin[], chosen: number[] | undefined, changes: Hex[] = []): Coin[] {
-  if (!chosen) return all;
-  return all.filter((c) => chosen.includes(c.index) || (c.kind === 'note' && changes.includes(c.salt!)));
+/** What a consolidation merges: everything, or only `of` (notes and deposits by commitment index: the chosen ones, or
+ * those held as its first merge is planned) and the notes its earlier rounds made of them. */
+export function mergePool(all: Coin[], of: number[] | undefined, changes: Hex[] = []): Coin[] {
+  if (!of) return all;
+  return all.filter((c) => of.includes(c.index) || (c.kind === 'note' && changes.includes(c.salt!)));
+}
+
+/** What a consolidation has left to merge of the spendable `all`. One of no chosen coins takes `all` as `held` the
+ * first time, and keeps to it after. */
+export function poolOf(data: SpendData, all: Coin[]): Coin[] {
+  if (!data.chosen) data.held ??= all.map((c) => c.index);
+  return mergePool(all, data.chosen ?? data.held, data.changes);
 }
 
 /** The inputs of the one JoinSplit that pays `need` (see `pick`), or why there is none: merging everything worth it
@@ -363,7 +375,8 @@ export async function planStep(ctx: Ctx, op: SpendOperation): Promise<Step | Mer
     const merging = new Set(inputsOf(op).map((c) => c.index));
     const left = data.chosen?.filter((i) => !merging.has(i));
     if (left && chosenSettling(ctx, op.chainId, left, all)) return null;
-    const merge = mergeRound(mergePool(all, data.chosen, data.changes), fee);
+    const pool = poolOf(data, all);
+    const merge = mergeRound(pool, fee);
     const gross = await grossed(ctx, op.chainId, op.tokenId, fee);
     const total = merge?.reduce((s, x) => s + x.value, 0n) ?? 0n;
     if (!merge || total <= gross) {
@@ -371,7 +384,9 @@ export async function planStep(ctx: Ctx, op: SpendOperation): Promise<Step | Mer
         fail('invalid', 'the chosen notes and deposits are worth no more than the fee');
       return 'done';
     }
-    if (feesOf(op) + gross > data.maxFee)
+    // every merge left, counted as a quote counts them: where the fees would stop a later one, none before it is paid
+    // for either
+    if (feesOf(op) + BigInt(roundsToMerge(pool)) * gross > data.maxFee)
       fail('fee-too-high', `consolidating would exceed the fee limit ${data.maxFee}`);
     return {
       inputs: merge,
@@ -1042,7 +1057,9 @@ async function advanceMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Prom
 }
 
 /** Whether a relayed merge is final, its inputs then spent and its fee paid. One a reorg dropped goes back to be relayed
- * again; if it did land after all, that reverts and finds it. */
+ * again; if it did land after all, that reverts and finds it. A final one is left to its caller to save, together with
+ * its leaving the merges under way: saved apart, a wallet closed between the two would find it final again, and count
+ * its fee twice. */
 async function settleMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Promise<boolean> {
   step.relayedAt ??= await nullifiersPast(chainCtx(ctx, op.chainId).indexer, step.relayedBlock!);
   const now = await standing(ctx, op, step);
@@ -1054,7 +1071,6 @@ async function settleMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Promi
   if (now !== 'landed') return false;
   markSpent(ctx, op, step);
   op.data.paid += step.fee;
-  await ctx.save();
   return true;
 }
 
@@ -1088,6 +1104,7 @@ export async function advanceConsolidation(
   // out what they paid
   const failing = async (e: unknown, m?: MergeStep) => {
     if (!failsOperation(e) || op.status !== 'pending') throw e;
+    delete data.held; // no merge is planned after this
     if (m) drop(m);
     if (stepsOf(op).length === 0) throw e;
     data.failure ??= { code: e.code, message: e.message };
@@ -1115,6 +1132,7 @@ export async function advanceConsolidation(
     const next = await plan().catch(async (e) => (await failing(e), null));
     if (!next || op.status !== 'pending') return;
     if (next === 'done') {
+      delete data.held;
       if (data.step || data.landing?.length) data.merged = true;
       else op.status = 'done';
       await ctx.save();

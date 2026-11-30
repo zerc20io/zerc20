@@ -22,6 +22,7 @@ import {
   nullifiersPast,
   payWith,
   pick,
+  poolOf,
   relayedState,
   roundsToMerge,
   settling,
@@ -88,6 +89,24 @@ test('merges to consolidate, and a consolidation of chosen coins only', () => {
   expect(roundsToMerge(mergePool(all, [2, 3]))).toBe(1);
   expect(mergePool(all, [1, 3]).map((c) => c.index)).toEqual([1, 3]);
   expect(mergeRound(mergePool(all, [1, 3]), 10n)?.map((c) => c.index)).toEqual([3, 1]);
+});
+
+test('a consolidation leaves a coin spendable only after its first merge to the next one', () => {
+  const data = { to: { kind: 'self' }, maxFee: 10n, step: null, paid: 0n } as SpendOperation['data'];
+  // its first merge is planned from the two it holds, and makes note 4 of them; deposit 3 is spendable only then
+  const first = [burn(1, 200n), note(2, 100n)];
+  expect(poolOf(data, first)).toEqual(first);
+  data.changes = ['0x09'];
+  const merged: Coin = { ...note(4, 290n), salt: '0x09' };
+  const pool = poolOf(data, [merged, burn(3, 50n)]);
+  expect(pool).toEqual([merged]);
+  expect(mergeRound(pool, 10n)).toBeNull(); // nothing left to merge: it is done, with the one merge it began with
+  // one it began with and has not merged yet still is, in a later round
+  expect(poolOf(data, [merged, note(2, 100n), burn(3, 50n)]).map((c) => c.index)).toEqual([4, 2]);
+  // chosen coins are the pool, and nothing is taken as held
+  const chosen = { ...data, chosen: [3], held: undefined, changes: [] };
+  expect(poolOf(chosen, [merged, burn(3, 50n)]).map((c) => c.index)).toEqual([3]);
+  expect(chosen.held).toBeUndefined();
 });
 
 test('a payment is one JoinSplit, or fails with what to do instead', () => {
@@ -365,7 +384,7 @@ test('a consolidation plans each merge once a block holds the last, sees each to
   const op = {
     kind: 'consolidate',
     status: 'pending',
-    data: { to: { kind: 'self' }, step: null, paid: 0n },
+    data: { to: { kind: 'self' }, step: null, paid: 0n, held: [1, 2] },
   } as unknown as SpendOperation;
   const ctx = { save: async () => {} } as unknown as Ctx;
   // what each merge does next: null while it is not in a block (proving, or dropped and relayed again)
@@ -387,10 +406,10 @@ test('a consolidation plans each merge once a block holds the last, sees each to
   await sync(); // m1 in a block; the next waits for a proved root over its note
   expect([op.data.step, op.data.landing ?? []]).toEqual([m1, []]);
   await sync(); // m2 planned while m1 is not final, and being proved
-  expect([op.data.step, op.data.landing]).toEqual([m2, [m1]]);
+  expect([op.data.step, op.data.landing, op.data.held]).toEqual([m2, [m1], [1, 2]]);
   merged.length = 0;
-  await sync(); // m2 in a block; nothing left to merge
-  expect([op.data.merged, landed(op), op.status]).toEqual([true, true, 'pending']);
+  await sync(); // m2 in a block; nothing left to merge, so what it held is kept no longer
+  expect([op.data.merged, landed(op), op.status, op.data.held]).toEqual([true, true, 'pending', undefined]);
   merged.length = 0;
   await sync(); // a reorg dropped m1: m2, which spends its note, waits until m1 is in a block again
   expect(merged).toEqual([m1]);
