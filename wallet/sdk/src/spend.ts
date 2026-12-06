@@ -30,7 +30,7 @@ import { type ErrorCode, fail, failsOperation } from './errors.js';
 import { prove } from './prove.js';
 import { scan } from './scan.js';
 import type { Indexer } from './servers.js';
-import { attest, proofOf, relay, relayMerge, relayerFees, requestProof } from './services.js';
+import { Later, attest, proofOf, relay, relayMerge, relayerFees, requestProof } from './services.js';
 import { type NoteRecord, type OperationRecord, type Position, type SpendOperation, unspent } from './state.js';
 import { commitmentsAt, noteReceipt, nullifiersBefore, storageState, takeRefresh, tokenIds } from './sync.js';
 import { aspPath, aspPaths, commitmentPath, commitmentPaths } from './tree.js';
@@ -67,7 +67,8 @@ export interface Step {
   witness?: string;
   statement?: Record<string, string>;
   request?: object;
-  /** Reverts with no sign of it on chain: proved again with the same outputs a few times, then failed. */
+  /** Relays the relayer refused with no sign of it on chain: relayed again a few times, a wait apart, or proved again
+   * first where a fresh proof passes (`Reverted.stale`), then failed. */
   attempts: number;
   /** Once relayed: the block the relayer saw it mined in. */
   relayedBlock?: number;
@@ -99,11 +100,12 @@ export interface MergeStep {
   /** The attester's `Merge`, and from `attested` on the `MergeRequest` short of its proof. */
   statement?: Record<string, unknown>;
   request?: Record<string, unknown>;
-  /** Refused by the prover, or reverting with no sign of it on chain: built again with the same output a few times,
-   * then failed. */
+  /** Proofs the prover failed and relays the relayer refused with no sign of it on chain: built again with the same
+   * output where that passes (a failed proof, a `Reverted.stale` relay), else relayed again, a few times, then
+   * failed. */
   attempts: number;
-  /** Built again after a relay of it reverted, which counts in `attempts` beside the prover's refusals: the request
-   * out may still land, so the step is not cancelled. */
+  /** A relay of it was refused, which counts in `attempts` beside the prover's refusals: the request out may still
+   * land, so the step is not cancelled. */
   sent?: true;
   /** As a JoinSplit's, with `proved` where a JoinSplit is `attested`. */
   relayedBlock?: number;
@@ -792,8 +794,8 @@ export function feesOf(op: SpendOperation): bigint {
 
 /** Whether `op` can still be cancelled, having paid nothing: a payment, withdrawal or consolidation under way with no
  * request out to the relayer, and no merge of it in a block. A step at its relay stage has one out, as its request leaves
- * the moment it gets there; so has one built again after a relay of it reverted, as that request may still land: a
- * JoinSplit's `attempts` count only those, and a merge, whose `attempts` count its prover's refusals too, is `sent`. */
+ * the moment it gets there; so has one the relayer refused, whatever its stage since, as that request may still land:
+ * a JoinSplit's `attempts` count only those, and a merge, whose `attempts` count its prover's refusals too, is `sent`. */
 export function cancellable(op: OperationRecord): boolean {
   if (op.status !== 'pending' || op.kind === 'deposit' || op.data.paid > 0n || op.data.landing?.length) return false;
   const step = op.data.step;
@@ -910,17 +912,20 @@ export async function advanceSpend(ctx: Ctx, op: SpendOperation): Promise<void> 
       // device. Proving it again cannot land it; relayed again next sync, it reverts the same until the indexer shows
       // the spend, and an indexer that never does shows as one behind the chain
       if (result.spent) fail('indexer-mismatch', 'the relayer finds an input spent that the indexer does not show');
-      // no input spent, so it is not on chain: the verifier or the relayer refuses it as it is. Proved and attested
-      // again with the same outputs, next sync, it gets past a root an emergency took back or an attester replaced
-      // since, though not past a fee that rose, a paused token or a blocked recipient. One that keeps reverting
+      // no input spent, so it is not on chain: the verifier or the relayer refuses it. One that keeps being refused
       // cannot land, so failing it frees its inputs
       if (++step.attempts > 3)
         fail(
           /the fee is/.test(result.reverted) ? 'fee-too-high' : 'invalid',
           `the transaction keeps reverting: ${result.reverted}`,
         );
-      step.stage = 'noted';
+      // proved and attested again with the same outputs, next sync, it gets past a root an emergency took back or an
+      // attester replaced since. Any other refusal a fresh attestation meets too, and a withdrawal's attestation
+      // spends one of the few screenings its notes get: the request is relayed again as it is, after a wait, as what
+      // refuses it (a fee that rose, a paused token) is no other at once
+      if (result.stale) step.stage = 'noted';
       await ctx.save();
+      if (!result.stale) throw new Later('unavailable', `transact-relayer: ${result.reverted}`);
       return;
     }
     placeChange(ctx, op, step.outputs[1].salt, result.noteIndex2);
@@ -947,18 +952,25 @@ export async function advanceSpend(ctx: Ctx, op: SpendOperation): Promise<void> 
   }
 }
 
+/** A failed proof that tells of the merge prover rather than of the merge: its enclave down, answering no proof, or
+ * restarted with another key since the witness was sealed. */
+const PROVER_FAILED = /the enclave is unavailable|the enclave answered no proof|fetch \/enclave again/;
+
 /** Takes a consolidation's merge as far as it can go now, saving before each step that leaves the device. True once
  * it is in a block. */
 async function advanceMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Promise<boolean> {
   const data = op.data;
   const c = chainCtx(ctx, op.chainId);
   const prover = ctx.network.mergeProver ?? fail('invalid', 'this network has no merge prover');
-  // built again from its inputs, after a refusal or a revert: the same output, so the same note in storage
-  const again = async (why: string) => {
+  // a refusal counts against the merge: one that keeps being refused cannot land. Then built again from its inputs
+  // where `rebuilt`, with the same output, so the same note in storage; and tried again only after a wait where `by`
+  // names the service whose answer is no other at once
+  const refused = async (why: string, rebuilt: boolean, by?: string) => {
     if (++step.attempts > 3)
       fail(/the fee is/.test(why) ? 'fee-too-high' : 'invalid', `the merge keeps failing: ${why}`);
-    step.stage = 'noted';
+    if (rebuilt) step.stage = 'noted';
     await ctx.save();
+    if (by) throw new Later('unavailable', `${by}: ${why}`);
     return false;
   };
   if (step.stage === 'planned') {
@@ -1018,7 +1030,13 @@ async function advanceMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Prom
       await ctx.save();
       return false;
     }
-    if (job.status !== 'done') return again(job.error ?? 'the merge prover refused it');
+    if (job.status !== 'done') {
+      const why = job.error ?? 'the merge prover refused it';
+      // the prover's own failure is built again only after a wait: its enclave is no better at once, and building
+      // the merge again takes a screening. It counts as a refusal does, as a merge that brings the enclave down
+      // fails the same way
+      return refused(why, true, PROVER_FAILED.test(why) ? 'merge prover' : undefined);
+    }
     const [proof] = decodeAbiParameters(NOVA_PROOF, job.proof!);
     step.request = { ...step.request!, proof };
     step.stage = 'proved';
@@ -1043,9 +1061,10 @@ async function advanceMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Prom
       }
       // as a JoinSplit's: relayed again next sync rather than proved again
       if (result.spent) fail('indexer-mismatch', 'the relayer finds an input spent that the indexer does not show');
-      // as a JoinSplit's: built again with the same output, next sync
+      // as a JoinSplit's: built again only where a fresh attestation and proof pass, as each costs a screening and
+      // minutes of the prover; else relayed again as it is, after a wait
       step.sent = true;
-      return again(result.reverted);
+      return refused(result.reverted, result.stale, result.stale ? undefined : 'transact-relayer');
     }
     placeChange(ctx, op, step.output.salt, result.noteIndex);
     data.txHashes = [...(data.txHashes ?? []), result.txHash];

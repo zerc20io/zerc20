@@ -1,8 +1,10 @@
 import { type NewRecord, emptyState } from '@zerc20/storage-sdk';
 import { bytesToHex, concat, getAddress, hexToBytes, numberToHex } from 'viem';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { type Ctx, owner } from '../src/context.js';
 import { core, initCore } from '../src/core.js';
+import { LOCAL_CHAIN_ID } from '../src/network.js';
+import { LATER_MS } from '../src/services.js';
 import { type NoteRecord, type Position, emptyWalletState, unspent } from '../src/state.js';
 import { applySpends, decisionEstimate, keyAll, syncAll, takeRefresh } from '../src/sync.js';
 import { type CoinInfo, Wallet, waitsOn } from '../src/wallet.js';
@@ -68,6 +70,52 @@ test('an operation whose next step keeps failing stays pending, saying why and s
   await new Promise((r) => setTimeout(r, 5));
   await wallet.sync().catch(() => {});
   expect(op!.retrying!.since.getTime()).toBe(since);
+});
+
+test('an operation a service tells to come back later is tried again only after the wait, not every sync', async () => {
+  await initCore();
+  const c = ctx([chain(LOCAL_CHAIN_ID, async () => [])]);
+  // an attester whose quota for these notes is used up
+  let asked = 0;
+  Object.assign(c.chains[0]!.chain, {
+    chainId: LOCAL_CHAIN_ID,
+    config: { attester: 'https://attester.example', attesterTrust: { development: true } },
+    fetch: async (url: string) => {
+      if (url.endsWith('/attestation')) return Response.json({ publicKey: `0x${'09'.repeat(32)}`, attestation: null });
+      asked++;
+      return new Response('these notes were screened too often; retry in a few minutes', { status: 429 });
+    },
+  });
+  const step = { stage: 'proved', statement: {}, witness: '{}', request: {}, attempts: 0 };
+  c.state.ops.push({
+    id: 'w',
+    kind: 'withdraw',
+    chainId: LOCAL_CHAIN_ID,
+    tokenId: 1,
+    amount: 1n,
+    createdMs: 0,
+    status: 'pending',
+    data: { to: { kind: 'public', address: `0x${'22'.repeat(20)}` }, maxFee: 0n, step, paid: 0n },
+  } as unknown as (typeof c.state.ops)[number]);
+  const wallet = new (Wallet as unknown as new (ctx: Ctx) => Wallet)(c);
+  const [op] = wallet.operations();
+  const sync = () => wallet.sync().catch(() => {}); // storage is down
+  const now = vi.spyOn(Date, 'now');
+  try {
+    now.mockReturnValue(1_000_000);
+    await sync();
+    expect(asked).toBe(1);
+    expect(op!.retrying).toMatchObject({ code: 'unavailable', message: expect.stringContaining('screened too often') });
+    now.mockReturnValue(1_000_000 + LATER_MS - 1);
+    await sync();
+    expect(asked).toBe(1);
+    now.mockReturnValue(1_000_000 + LATER_MS);
+    await sync();
+    expect(asked).toBe(2);
+    expect(op!.status).toBe('pending');
+  } finally {
+    now.mockRestore();
+  }
 });
 
 test('activity is what storage and the chain hold; operations add only a failure and what no change shows yet', async () => {

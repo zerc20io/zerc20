@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest';
+import { Chain } from '../src/chain.js';
 import type { Ctx } from '../src/context.js';
 import { WalletError } from '../src/errors.js';
 import {
@@ -6,6 +7,7 @@ import {
   type MergeStep,
   type Step,
   advanceConsolidation,
+  advanceSpend,
   bpsOf,
   cancellable,
   chosenSettling,
@@ -28,6 +30,8 @@ import {
   settling,
   withdrawalOf,
 } from '../src/spend.js';
+import type { ChainConfig } from '../src/network.js';
+import { Later } from '../src/services.js';
 import type { IndexerStatus } from '../src/servers.js';
 import type { DepositRecord, NoteRecord, OperationRecord, SpendOperation } from '../src/state.js';
 import { applyHits, dropReorged } from '../src/sync.js';
@@ -420,6 +424,97 @@ test('a consolidation plans each merge once a block holds the last, sees each to
   expect([op.data.step, op.status]).toEqual([null, 'done']);
 });
 
+test('a relay the relayer refuses goes again as it is after a wait, proved again only where a fresh proof passes, and fails once it keeps being refused', async () => {
+  let answer = '';
+  const relays: string[] = [];
+  const config = { chainId: 1n, rpcUrls: ['https://rpc.example'], transactRelayer: 'https://relayer.example' };
+  const chain = new Chain(config as unknown as ChainConfig, {
+    fetch: (async (url: string) => (relays.push(url), new Response(answer, { status: 400 }))) as typeof fetch,
+  });
+  // an indexer that shows no nullifier: nothing spent the inputs
+  const indexer = { status: async () => ({ nullifiers: 0 }), page: async () => new Uint8Array() };
+  const ctx = {
+    chains: [{ config, chain, indexer }],
+    state: { notes: [], deposits: [] },
+    save: async () => {},
+  } as unknown as Ctx;
+  const step = {
+    stage: 'attested',
+    inputs: [note(1, 50n)],
+    outputs: [{ role: 'recipient' }, { role: 'change' }],
+    statement: { nullifier0: '1', nullifier1: '2' },
+    request: {},
+    attempts: 0,
+  } as unknown as Step;
+  const op = {
+    kind: 'withdraw',
+    chainId: 1n,
+    status: 'pending',
+    data: { to: { kind: 'public' }, step, paid: 0n },
+  } as unknown as SpendOperation;
+
+  // the relayer's own rule, which an attestation made again meets too: the attested request stays, and waits
+  answer = 'takes 1955167 gas, more than the fee pays for (900000)';
+  for (const attempts of [1, 2]) {
+    const e = await advanceSpend(ctx, op).catch((e: unknown) => e);
+    expect(e).toBeInstanceOf(Later);
+    expect(e).toMatchObject({ code: 'unavailable', message: `transact-relayer: ${answer}` });
+    expect([step.stage, step.attempts, relays.length]).toEqual(['attested', attempts, attempts]);
+  }
+  // a root an emergency took back (UnprovedRoot): only a proof against another root passes, made at once
+  answer = 'server returned an error response: error code 3: execution reverted, data: "0xb8c643030001"';
+  await advanceSpend(ctx, op);
+  expect([step.stage, step.attempts]).toEqual(['noted', 3]);
+  // refused a fourth time, it cannot land
+  step.stage = 'attested';
+  answer = 'pays 1, the fee is 2';
+  await expect(advanceSpend(ctx, op)).rejects.toMatchObject({
+    code: 'fee-too-high',
+    message: 'the transaction keeps reverting: pays 1, the fee is 2',
+  });
+});
+
+test("a proof that failed on the prover's side is built again only after a wait; either way a failed proof counts against the merge", async () => {
+  let job = {};
+  const config = { chainId: 1n, rpcUrls: ['https://rpc.example'] };
+  const chain = new Chain(config as unknown as ChainConfig, {
+    fetch: (async () => Response.json(job)) as typeof fetch,
+  });
+  const ctx = {
+    network: { mergeProver: { url: 'https://prover.example', trust: { local: true } } },
+    chains: [{ config, chain }],
+    save: async () => {},
+  } as unknown as Ctx;
+  const step = { stage: 'proving', statement: { noteHash: '0x01' }, output: {}, attempts: 0 } as unknown as MergeStep;
+  const op = {
+    kind: 'consolidate',
+    chainId: 1n,
+    status: 'pending',
+    data: { to: { kind: 'self' }, step, paid: 0n },
+  } as unknown as SpendOperation;
+
+  job = { status: 'failed', error: 'the enclave is unavailable' };
+  const e = await advanceSpend(ctx, op).catch((e: unknown) => e);
+  expect(e).toBeInstanceOf(Later);
+  expect(e).toMatchObject({ code: 'unavailable', message: 'merge prover: the enclave is unavailable' });
+  // nothing went to the relayer: it can still be cancelled while it waits
+  expect([step.stage, step.attempts, cancellable(op)]).toEqual(['noted', 1, true]);
+
+  step.stage = 'proving';
+  job = { status: 'failed', error: 'the statement does not match the witness' };
+  await advanceSpend(ctx, op);
+  expect([step.stage, step.attempts]).toEqual(['noted', 2]);
+
+  // a merge whose proof keeps failing cannot land, whoever fails it
+  step.stage = 'proving';
+  step.attempts = 3;
+  job = { status: 'failed', error: 'the enclave is unavailable' };
+  await expect(advanceSpend(ctx, op)).rejects.toMatchObject({
+    code: 'invalid',
+    message: 'the merge keeps failing: the enclave is unavailable',
+  });
+});
+
 test('an operation is cancelled only while it has paid nothing and has no request out to the relayer', () => {
   const op = (status: string, step: object | null, kind = 'send', paid = 0n) =>
     ({ kind, status, data: { step, paid } }) as unknown as SpendOperation;
@@ -431,7 +526,7 @@ test('an operation is cancelled only while it has paid nothing and has no reques
   // a merge is attested before the merge prover proves it
   for (const stage of ['planned', 'noted', 'attested', 'proving']) expect(cancellable(merge(stage))).toBe(true);
   for (const stage of ['proved', 'relayed']) expect(cancellable(merge(stage))).toBe(false);
-  // proved again after a relay that reverted, whose request may still land
+  // a relay of it was refused, and that request may still land
   expect(cancellable(joinSplit('noted', 1))).toBe(false);
   expect(cancellable(merge('noted', { attempts: 1, sent: true }))).toBe(false);
   // built again after the prover refused it: nothing went out

@@ -62,7 +62,7 @@ import { type Network, checkNetwork } from './network.js';
 import { preload } from './prove.js';
 import { Asp, Indexer, type IndexerStatus, PAGE } from './servers.js';
 import { type Route, flushDepositAddress, rageExit, refundDepositAddress } from './rageExit.js';
-import { Relaying, registerDeposit, relayerFees, rewatchDeposit } from './services.js';
+import { LATER_MS, Later, Relaying, registerDeposit, relayerFees, rewatchDeposit } from './services.js';
 import {
   type Destination,
   type MergeStep,
@@ -321,8 +321,8 @@ export interface Operation {
   /** Why it failed, the code `wait()` throws. */
   readonly errorCode: ErrorCode | undefined;
   /** While pending, why its next step has kept failing since `since`: an error trying again may get past (a service
-   * down, a server behind the chain, or one of the wallet's own it cannot tell apart). It is tried again every sync;
-   * null once a try goes through or only waits. */
+   * down, a server behind the chain, or one of the wallet's own it cannot tell apart). It is tried again every sync,
+   * or a minute later where a service said to come back later; null once a try goes through or only waits. */
   readonly retrying: { message: string; code: ErrorCode | undefined; since: Date } | null;
   /** The transactions it sent so far: a deposit's, a payment's one, a consolidation's one per round. */
   readonly txHashes: Hex[];
@@ -590,8 +590,8 @@ export class Wallet {
   }
 
   /** At the end of a sync: lets the seed go when it was opened with a function for it, nothing waits behind the sync,
-   * and no payment, withdrawal or consolidation is in flight, as each may sign again (a JoinSplit that reverts is
-   * proved again, and every merge round is signed). */
+   * and no payment, withdrawal or consolidation is in flight, as each may sign again (a JoinSplit refused for a root
+   * the chain took back is proved again, and every merge round is signed). */
   #dropSeed(): void {
     if (!this.#unlock || this.#busy > 1) return;
     if (this.#ctx.state.ops.some((o) => o.status === 'pending' && o.kind !== 'deposit')) return;
@@ -666,6 +666,8 @@ export class Wallet {
     // as syncAll read them: a chain it could not read keeps those read before
     this.#tokens = this.#ctx.chains.flatMap((c) => c.chain.known);
     for (const op of this.#ctx.state.ops.filter((o) => o.status === 'pending')) {
+      // a service said to come back later: its next try waits until then
+      if (Date.now() < (op.retrying?.untilMs ?? 0)) continue;
       try {
         if (op.kind === 'send' || op.kind === 'withdraw' || op.kind === 'consolidate')
           await advanceSpend(this.#ctx, op);
@@ -684,7 +686,10 @@ export class Wallet {
             message,
             code: e instanceof WalletError ? e.code : undefined,
             sinceMs: op.retrying?.sinceMs ?? Date.now(),
+            untilMs: e instanceof Later ? Date.now() + LATER_MS : undefined,
           };
+          // kept, so that a wallet opened again meanwhile waits too; one that cannot save it waits all the same
+          if (e instanceof Later) await this.#ctx.save().catch(() => {});
           continue;
         }
         delete op.retrying;

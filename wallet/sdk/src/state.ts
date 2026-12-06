@@ -174,8 +174,9 @@ interface OperationBase {
   error?: string;
   /** Why it failed, for the app to act on. */
   errorCode?: ErrorCode;
-  /** While pending: why its next step keeps not going through, tried again every sync, and since when. */
-  retrying?: { message: string; code?: ErrorCode; sinceMs: number };
+  /** While pending: why its next step keeps not going through, and since when. Tried again every sync, or from
+   * `untilMs` on where a service said to come back later. */
+  retrying?: { message: string; code?: ErrorCode; sinceMs: number; untilMs?: number };
 }
 
 /** A deposit from the account into a burn address. */

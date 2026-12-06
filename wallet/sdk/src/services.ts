@@ -72,6 +72,18 @@ export async function enclaveKey(chain: Chain, url: string, trust: ProverTrust, 
   }
 }
 
+/** An error whose next try waits `LATER_MS`, as one made at once meets the same answer. An attester or a merge prover
+ * that answers a statement with 429 or 503 says so itself: a quota used up, a queue that is full, or its enclave or its
+ * screening down, and an attester whose screening failed spends one of the notes' few screenings on each try. */
+export class Later extends WalletError {}
+export const LATER_MS = 60_000;
+
+/** `what`'s refusal `r`, as the error it throws: `Later` where it says so, else for good only where `r` is a 400. */
+function refusal(what: string, r: { status: number; body: string }): never {
+  if (r.status === 429 || r.status === 503) throw new Later('unavailable', `${what}: ${r.body}`);
+  return fail(r.status === 400 ? 'invalid' : 'unavailable', `${what}: ${r.body}`);
+}
+
 /** The attester's signature over `statement`, once its enclave has checked `witness` (JSON): a JoinSplit's, or with
  * `inputs`, a merge's of that many inputs. */
 export async function attest(chain: Chain, statement: object, witness: string, inputs?: number): Promise<Hex> {
@@ -89,9 +101,9 @@ export async function attest(chain: Chain, statement: object, witness: string, i
     if (r.body.includes('fetch /attestation again') && attempt === 0) continue;
     // a screening's verdict: asking again gets the same, and spends the notes' screenings for nothing
     if (r.status === 403) return fail('recipient-refused', `attester: ${r.body}`);
-    // a root its indexer has not derived yet is a 400 too, but one that passes
-    const later = r.status !== 400 || r.body.includes('retry once');
-    return fail(later ? 'unavailable' : 'invalid', `attester: ${r.body}`);
+    // a root its indexer has not derived yet is a 400 too, but one that passes, and soon
+    if (r.body.includes('retry once')) return fail('unavailable', `attester: ${r.body}`);
+    return refusal('attester', { status: r.status, body: r.body });
   }
 }
 
@@ -125,14 +137,20 @@ export interface Relayed {
 export class Relaying extends WalletError {}
 
 /** A request the relayer refused, as the call reverts or by its own rules. `spent`: the verifier's revert says an input
- * is spent on chain already, which the indexer may not show yet. */
+ * is spent on chain already, which the indexer may not show yet. `stale`: it says the request rests on a root or an
+ * attester the verifier takes no longer, so the same payment proved and attested again passes. Any other refusal (a fee
+ * that rose, gas the fee does not pay for, a paused token) is of the payment itself, whatever its proof. */
 export interface Reverted {
   reverted: string;
   spent: boolean;
+  stale: boolean;
 }
 
-/** The revert data of the verifier's `NullifierAlreadyUsed`, which a relayer's answer quotes. */
+/** The revert data of the verifier's errors, which a relayer's answer quotes. */
 const NULLIFIER_USED = toFunctionSelector('NullifierAlreadyUsed(uint256)');
+const STALE = ['UnprovedRoot(uint64,uint256)', 'UnacceptedAspRoot(uint256)', 'UnauthorizedAttestation(address)'].map(
+  (e) => toFunctionSelector(e),
+);
 
 /** Has the relayer submit `request`. A 400 means the call reverts, which includes "already landed". */
 export const relay = (
@@ -154,7 +172,10 @@ async function relayed<T>(chain: Chain, url: string, body: object): Promise<T | 
   // the same request goes again next sync, and lands at most once
   const r = await post<T>(chain, url, body, 15 * 60_000);
   if (typeof r.body !== 'string') return r.body;
-  if (r.status === 400) return { reverted: r.body, spent: r.body.toLowerCase().includes(NULLIFIER_USED) };
+  if (r.status === 400) {
+    const quotes = (selector: string) => (r.body as string).toLowerCase().includes(selector);
+    return { reverted: r.body, spent: quotes(NULLIFIER_USED), stale: STALE.some(quotes) };
+  }
   if (r.status === 409) throw new Relaying('unavailable', `transact-relayer: ${r.body}`);
   return fail('unavailable', `transact-relayer: HTTP ${r.status}: ${r.body}`);
 }
@@ -173,7 +194,7 @@ export async function requestProof(
   const key = await enclaveKey(chain, `${p.url}/enclave`, p.trust, 'merge prover');
   const sealed = bytesToHex(core.sealMergeWitness(key, witness, MERGE_PAD * inputs));
   const r = await post<{ status: string }>(chain, `${p.url}/proofs`, { statement, witness: sealed }, 60_000);
-  if (typeof r.body === 'string') fail(r.status === 400 ? 'invalid' : 'unavailable', `merge prover: ${r.body}`);
+  if (typeof r.body === 'string') refusal('merge prover', { status: r.status, body: r.body });
 }
 
 /** Where the proof of the merge that outputs `noteHash` stands, asked through `chain`'s fetch: `null` when the prover

@@ -43,9 +43,10 @@ proof, attestation, relay. A sync after a reload resumes it where it stopped.
 **The seed can stay away.** Opened with a function that gives the seed, a wallet keeps only what spends nothing: the
 view key, the state's key, and each key's public and nullifying keys. Burn addresses derive from the view key, as a
 salt spends nothing, so deposits never ask for the seed. Payments, withdrawals, merges and rage exits do, and the
-wallet lets it go once nothing in flight signs again: a JoinSplit that reverts is proved again, and each merge round
-is signed. A receive code has a key of its own, derived for the next few while the seed is held. A note paid to a
-code another device made meanwhile waits for the seed's return, since storage tells of a note only once.
+wallet lets it go once nothing in flight signs again: a JoinSplit refused for a root the chain took back is proved
+again, and each merge round is signed. A receive code has a key of its own, derived for the next few while the seed is
+held. A note paid to a code another device made meanwhile waits for the seed's return, since storage tells of a note
+only once.
 
 **A view key shows the account and spends nothing.** It holds the address, the view key and the wallet's own
 nullifying key and signing key hash, so another device finds what the account holds and sees what it spends. `watch`
