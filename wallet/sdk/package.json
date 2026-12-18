@@ -49,14 +49,17 @@
     "@types/node": "24.19.2",
     "typescript": "6.0.3",
     "viem": "2.57.7",
-    "vite": "8.3.4",
-    "vitest": "4.1.11"
+    "vite": "8.3.8",
+    "vitest": "4.1.12"
   },
   "engines": {
     "node": ">=22.12"
   },
   "overrides": {
-    "underscore": "1.13.8"
+    "underscore": "1.13.8",
+    "viem": {
+      "ws": "8.23.1"
+    }
   },
   "publishConfig": {
     "access": "public"

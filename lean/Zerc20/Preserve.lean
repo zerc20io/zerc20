@@ -1024,7 +1024,7 @@ theorem Inv.rage_deposit (hI : Inv R s) (hyp : RunHyp R S O) (hpre : s.ledger.le
 
 theorem Inv.rageExit (hI : Inv R s) (hyp : RunHyp R S O) (hpre : s.ledger.leaves <+: R.leaves)
     {req : Verifier.RageReq} {w : RE.Wit} (hc : StepCtx R s (.rageExit req w))
-    (hs : Verifier.rageExit h E req w s = some s') : Inv R s' := by
+    (hs : Verifier.rageExit h E A req w s = some s') : Inv R s' := by
   obtain ⟨-, -, hcommits, hlen, hchain, htag, htok, haddr, hspec, hnf, s2, h2, rfl⟩ :=
     rageExit_spec hs
   obtain ⟨t, a, v, hl, ht, ha, hv, hop, hnfeq⟩ :=
@@ -1457,11 +1457,11 @@ theorem Inv.checkpointBefore (hI : Inv R s) (hyp : RunHyp R S O) (hpre : s.ledge
   · exact hI.checkpoints i hi
 
 theorem Inv.proveRoot (hI : Inv R s) (hyp : RunHyp R S O) (hpre : s.ledger.leaves <+: R.leaves)
-    {new : RootSt} {ws : List Root.Wit} (hc : StepCtx R s (.proveRoot new ws))
-    (hs : CommitmentLedger.proveRootTransition h new ws s = some s') : Inv R s' := by
+    {new : RootSt} {att : Addr} {ws : List Root.Wit} (hc : StepCtx R s (.proveRoot new att ws))
+    (hs : CommitmentLedger.proveRootTransition h A new att ws s = some s') : Inv R s' := by
   simp only [CommitmentLedger.proveRootTransition, bind, Option.bind_eq_some_iff,
     guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
-  obtain ⟨⟨hcap, -⟩, -, hlt, c, hch, rfl, ⟨hlen, hchain⟩, rfl⟩ := hs
+  obtain ⟨⟨hcap, -⟩, -, hlt, c, hch, rfl, -, ⟨hlen, hchain⟩, rfl⟩ := hs
   obtain ⟨hni, hc0⟩ := hI.hashChainAt hch
   obtain ⟨hoi, hoc, hor⟩ := hI.rootState
   have hcalls := hc.calls
@@ -1543,7 +1543,7 @@ theorem Inv.step (hI : Inv R s) {S : Set (List F)} {O : Set (F × F × F)} (hyp 
   | donate t v => exact hI.donate hs
   | reserveHashChain => exact hI.reserveHashChain hs
   | checkpointBefore e p cs => exact hI.checkpointBefore hyp hpre hc hs
-  | proveRoot new ws => exact hI.proveRoot hyp hpre hc hs
+  | proveRoot new att ws => exact hI.proveRoot hyp hpre hc hs
   | transact req w => exact hI.transact hyp hpre hc hs
   | merge req ws => exact hI.merge hyp hpre hc hs
   | rageExit req w => exact hI.rageExit hyp hpre hc hs
@@ -1554,6 +1554,12 @@ theorem Inv.step (hI : Inv R s) {S : Set (List F)} {O : Set (F × F × F)} (hyp 
     exact hI.keeping rfl rfl rfl rfl (fun _ hx => hx) (fun _ _ => rfl) (fun _ h => absurd rfl h)
       hI.checkpoints hI.proved hI.rootState
   | claimFees t rc => exact hI.claimFees (hc.frozen _ (by simp [Action.debits])) hs
+  | register a image =>
+    simp only [exec, AttesterRegistry.register, bind, Option.bind_eq_some_iff, guard_eq_some_unit,
+      exists_const, Option.pure_def, Option.some.injEq] at hs
+    obtain ⟨-, rfl⟩ := hs
+    exact hI.keeping rfl rfl rfl rfl (fun _ hx => hx) (fun _ _ => rfl) (fun _ h => absurd rfl h)
+      hI.checkpoints hI.proved hI.rootState
   | sign m =>
     simp only [exec, Option.some.injEq] at hs
     subst hs

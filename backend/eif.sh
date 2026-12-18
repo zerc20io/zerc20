@@ -5,6 +5,7 @@
 # So anyone can check that a published PCR0 is this source's, and no one has to trust the machine that built the EIF
 # an instance runs. PCR0 measures the kernel and init nitro-cli packs in, and the image's files with their times:
 # nitro-cli runs from a pinned image (backend/nitro-cli.Dockerfile), and each enclave's Dockerfile pins the rest.
+# backend/enclave/pcr0s holds what it prints for the commit.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 usage="usage: backend/eif.sh attester|merge-prover <out.eif> [<setup.json>]"
@@ -28,7 +29,7 @@ platform=linux/arm64
 # a name of this run's own: nitro-cli reads the image by name, and another run's build would take a shared one
 image=zerc20-$name-enclave-$$
 trap 'docker rmi "$image" >/dev/null 2>&1 || true' EXIT
-docker build --platform $platform -f "$root/backend/$name/Dockerfile" -t "$image" "$@" "$root" >&2
+docker build --platform $platform -f "$root/backend/enclave/$name/Dockerfile" -t "$image" "$@" "$root" >&2
 docker build --platform $platform -q -t zerc20-nitro-cli - <"$root/backend/nitro-cli.Dockerfile" >/dev/null
 # nitro-cli reads the image from the Docker daemon, so it takes the daemon's socket
 docker run --rm --platform $platform -v /var/run/docker.sock:/var/run/docker.sock \

@@ -136,6 +136,7 @@ structure Frame (s s' : State) : Prop where
   ledger : s'.ledger = s.ledger
   ghost : s'.ghost = s.ghost
   verifier : s'.verifier.noAccrued = s.verifier.noAccrued
+  registry : s'.registry = s.registry
   blocked : s'.blocked = s.blocked
 
 theorem Frame.used {s s' : State} (f : Frame s s') : s'.verifier.used = s.verifier.used :=
@@ -146,7 +147,7 @@ theorem Frame.fees {s s' : State} (f : Frame s s') : s'.verifier.fees = s.verifi
 
 theorem Frame.trans {s1 s2 s3 : State} (f1 : Frame s1 s2) (f2 : Frame s2 s3) : Frame s1 s3 :=
   ⟨f2.ledger.trans f1.ledger, f2.ghost.trans f1.ghost, f2.verifier.trans f1.verifier,
-    f2.blocked.trans f1.blocked⟩
+    f2.registry.trans f1.registry, f2.blocked.trans f1.blocked⟩
 
 /-- A token's books after paying out `d`: as much minted or released, and no balance lower. -/
 structure Payout (tk tk' : TokenSt) (d : ℕ) : Prop where
@@ -161,7 +162,7 @@ def PaidOut (t d : ℕ) (s s' : State) : Prop :=
 
 theorem PaidOut.refl {t : ℕ} {s : State} (ht : s.tokens t ≠ none) : PaidOut t 0 s s := by
   obtain ⟨tk, htk⟩ := Option.ne_none_iff_exists'.mp ht
-  exact ⟨⟨rfl, rfl, rfl, rfl⟩, fun _ _ => rfl, tk, tk, htk, htk, ⟨by omega, fun _ => le_rfl, id⟩⟩
+  exact ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, fun _ _ => rfl, tk, tk, htk, htk, ⟨by omega, fun _ => le_rfl, id⟩⟩
 
 theorem PaidOut.trans {t a b : ℕ} {s1 s2 s3 : State} (h12 : PaidOut t a s1 s2)
     (h23 : PaidOut t b s2 s3) : PaidOut t (a + b) s1 s3 := by
@@ -193,7 +194,7 @@ theorem mint_paid {t : ℕ} {rcpt : Addr} {v : ℕ} {s s' : State} (hr : rcpt �
   obtain ⟨tk, htk, -, -, -, -, -, -, hm, hs⟩ := update_eq.mp hs
   simp only [true_or, if_true] at hs
   subst hs
-  refine ⟨⟨rfl, rfl, rfl, rfl⟩, fun t' ht => by simp [setToken_tokens, ht], tk, tk.move 0 rcpt v, htk,
+  refine ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, fun t' ht => by simp [setToken_tokens, ht], tk, tk.move 0 rcpt v, htk,
     by simp [setToken_tokens], ⟨?_, fun a => ?_, fun hb => TokenSt.move_books hb hm⟩⟩
   · simp only [TokenSt.move, if_true, hr, if_false]
   · simp only [TokenSt.move, if_true, hr, if_false, Finsupp.update_apply]
@@ -206,7 +207,7 @@ theorem release_paid {t v : ℕ} {s s' : State} (hs : ZERC20.release t v s = som
   simp only [ZERC20.release, bind, Option.bind_eq_some_iff, guard_eq_some_unit, exists_const,
     Option.pure_def, Option.some.injEq] at hs
   obtain ⟨tk, htk, hv, rfl⟩ := hs
-  refine ⟨⟨rfl, rfl, rfl, rfl⟩, fun t' ht => by simp [setToken_tokens, ht], tk,
+  refine ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, fun t' ht => by simp [setToken_tokens, ht], tk,
     { tk with underlying := tk.underlying - v }, htk, by simp [setToken_tokens],
     ⟨by simp; omega, fun _ => le_rfl, fun hb => hb⟩⟩
 
@@ -234,7 +235,7 @@ theorem payFee_paid {t fee : ℕ} {s s' : State} (ht : s.tokens t ≠ none)
       Option.some.injEq] at hs
     obtain ⟨s1, h1, rfl⟩ := hs
     have p := payOut_paid h1
-    exact ⟨p.1.trans ⟨rfl, rfl, rfl, rfl⟩, p.2.1, p.2.2⟩
+    exact ⟨p.1.trans ⟨rfl, rfl, rfl, rfl, rfl⟩, p.2.1, p.2.2⟩
 
 theorem settleWithdraw_paid {t : ℕ} {rcpt : Addr} {g : ℕ} {u : Bool} {s s' : State}
     (ht : s.tokens t ≠ none) (hs : Verifier.settleWithdraw h E t rcpt g u s = some s') :
@@ -317,7 +318,7 @@ theorem merge_spec {req : Verifier.MergeReq} {ws : List Merge.Wit} {s s' : State
 commitment is a transfer of a live token whose burn address the proof opens, the nullifier is
 fresh, and the deposit is minted back to its sender. -/
 theorem rageExit_spec {req : Verifier.RageReq} {w : RE.Wit} {s s' : State}
-    (hs : Verifier.rageExit h E req w s = some s') :
+    (hs : Verifier.rageExit h E A req w s = some s') :
     s.verifier.paused = false ∧ (∀ c ∈ req.commits, c.length = 4 ∧ ∀ v ∈ c, v < UINT256) ∧
       req.commits ≠ [] ∧ req.commits.length ≤ req.checkpointIndex ∧
       s.hashChainAt req.checkpointIndex = some (req.commits.foldl h.hc req.prev) ∧
@@ -332,7 +333,7 @@ theorem rageExit_spec {req : Verifier.RageReq} {w : RE.Wit} {s s' : State}
         s' = Verifier.recordSpent [req.index] s2 := by
   simp only [Verifier.rageExit, bind, Option.bind_eq_some_iff, guard_eq_some_unit, exists_const,
     Option.pure_def, Option.some.injEq, spend_eq, verifySegment_eq] at hs
-  obtain ⟨⟨h1, h2⟩, idx, ⟨h3, h4, h5, rfl⟩, ⟨h6, h7, h8, h9⟩, s1, ⟨⟨-, h10⟩, rfl⟩, s2, h11, rfl⟩ := hs
+  obtain ⟨⟨h1, h2⟩, idx, ⟨h3, h4, h5, rfl⟩, ⟨h6, h7, h8, -, h9⟩, s1, ⟨⟨-, h10⟩, rfl⟩, s2, h11, rfl⟩ := hs
   exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, by simpa using h10, s2, h11, rfl⟩
 
 end actions

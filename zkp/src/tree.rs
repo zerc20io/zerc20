@@ -50,8 +50,9 @@ impl Default for IncrementalTree {
 impl IncrementalTree {
     /// The tree at `next_index` leaves, from its frontier: `filled[level]` is
     /// the root of the full subtree left of position `next_index` at `level`,
-    /// read only where bit `level` of `next_index` is 1.
-    fn from_frontier(next_index: u64, filled: [Fr; TREE_HEIGHT]) -> Self {
+    /// read only where bit `level` of `next_index` is 1. Its root commits to every node read, so a frontier that
+    /// gives the root of a known tree is that tree's.
+    pub fn from_frontier(next_index: u64, filled: [Fr; TREE_HEIGHT]) -> Self {
         let zeros = Self::default().zeros;
         // the path of position `next_index`, which is empty
         let root = (0..TREE_HEIGHT).fold(Fr::from(0u64), |current, level| {
@@ -68,6 +69,11 @@ impl IncrementalTree {
             next_index,
             root,
         }
+    }
+
+    /// The frontier [`IncrementalTree::from_frontier`] takes, with the count of leaves.
+    pub fn frontier(&self) -> (u64, [Fr; TREE_HEIGHT]) {
+        (self.next_index, self.filled)
     }
 
     /// Appends `leaf` and returns the sibling path of its position, which is

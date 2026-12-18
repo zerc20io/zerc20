@@ -7,6 +7,7 @@ import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/U
 import {IRootDeciderVerifier, NovaDeciderProof} from "./interfaces/INovaDeciderVerifier.sol";
 import {ITokenRegistry} from "./interfaces/ITokenRegistry.sol";
 import {Protocol} from "./libs/Protocol.sol";
+import {AttesterRegistry} from "./AttesterRegistry.sol";
 
 /// @title CommitmentLedger
 /// @dev UUPS proxy; future implementations must retain this namespace. Upgrades are owner-only.
@@ -15,7 +16,9 @@ import {Protocol} from "./libs/Protocol.sol";
 /// @dev Only the Factory-created token bound to the commitment's token id may append.
 ///      hashChain' = SHA256(hashChain || f0 || f1 || f2 || f3) mod 2^248.
 ///      A root proof moves (index, hashChain, root) from the current state to a ledger checkpoint.
-///      The Nova root decider checks it directly, with `i`, `z_0` and `z_i` rebuilt here.
+///      The Nova root decider checks it directly, with `i`, `z_0` and `z_i` rebuilt here, and an attester
+///      signs the same move once its enclave has appended the commitments itself, so a broken proof system
+///      alone proves no root.
 ///      A root stays accepted unless an emergency bounds it or a recovery withdraws it. A soundness bug
 ///      in the root circuit lets anyone prove a forged root: a guardian or the owner then stops proving
 ///      and bounds the accepted roots to the last one the indexer derived itself (`enterEmergency`),
@@ -27,6 +30,16 @@ contract CommitmentLedger layout at erc7201("zerc20.storage.CommitmentLedger")
     Ownable2StepUpgradeable,
     UUPSUpgradeable
 {
+    /// @dev The EIP-712 statement an attester signs, in the registry's domain: the root state a proof moves from
+    ///      and the one it moves to.
+    bytes32 private constant ROOT_TRANSITION_TYPEHASH = keccak256(
+        "RootTransition(uint64 oldIndex,uint256 oldHashChain,uint256 oldRoot,uint64 newIndex,uint256 newHashChain,"
+        "uint256 newRoot)"
+    );
+
+    /// @custom:oz-upgrades-unsafe-allow state-variable-immutable
+    AttesterRegistry private immutable REGISTRY;
+
     struct RootState {
         uint64 index;
         uint256 hashChain;
@@ -88,7 +101,9 @@ contract CommitmentLedger layout at erc7201("zerc20.storage.CommitmentLedger")
     error AcceptsEmptyProof(IRootDeciderVerifier verifier);
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {
+    constructor(AttesterRegistry registry_) {
+        require(address(registry_) != address(0), ZeroAddress());
+        REGISTRY = registry_;
         _disableInitializers();
     }
 
@@ -110,6 +125,11 @@ contract CommitmentLedger layout at erc7201("zerc20.storage.CommitmentLedger")
 
     function factory() external view returns (ITokenRegistry) {
         return _ledgerStorage.factory;
+    }
+
+    /// @notice The attesters whose signature every root proof needs beside it.
+    function registry() external view returns (AttesterRegistry) {
+        return REGISTRY;
     }
 
     function rootVerifier() external view returns (IRootDeciderVerifier) {
@@ -240,8 +260,13 @@ contract CommitmentLedger layout at erc7201("zerc20.storage.CommitmentLedger")
     }
 
     /// @notice Advance the proven root from the current root state to `newState` at a ledger checkpoint;
-    ///         reverts unless the proof folds one step per commitment in between.
-    function proveRootTransition(RootState calldata newState, NovaDeciderProof calldata proof) external {
+    ///         reverts unless the proof folds one step per commitment in between, and `attestation` is an
+    ///         attester's EIP-712 signature over the same move (`RootTransition`).
+    function proveRootTransition(
+        RootState calldata newState,
+        NovaDeciderProof calldata proof,
+        bytes calldata attestation
+    ) external {
         _validate(newState);
         LedgerStorage storage $ = _ledgerStorage;
         require($.bound == type(uint64).max, InEmergency());
@@ -252,25 +277,34 @@ contract CommitmentLedger layout at erc7201("zerc20.storage.CommitmentLedger")
         (uint256 checkpoint, bool exists) = _hashChainAt(newState.index);
         require(exists && checkpoint == newState.hashChain, CheckpointMismatch(newState.index));
 
-        try $.rootVerifier
-            .verifyDeciderProof(
-                newState.index - old.index,
-                [uint256(old.index), old.hashChain, old.root],
-                [uint256(newState.index), newState.hashChain, newState.root],
-                proof.challenge,
-                proof.runningCmE,
-                proof.cmT,
-                proof.runningCmW,
-                proof.incomingCmW,
-                proof.proof
-            ) {}
-        catch {
-            revert InvalidProof();
-        }
+        REGISTRY.check(keccak256(abi.encode(ROOT_TRANSITION_TYPEHASH, old, newState)), attestation);
+        _verifyTransition($.rootVerifier, old, newState, proof);
 
         $.rootState = newState;
         $.provedIn[newState.index][newState.root] = $.era;
         emit RootProved(old.index, newState.index, newState.root);
+    }
+
+    function _verifyTransition(
+        IRootDeciderVerifier verifier,
+        RootState memory old,
+        RootState calldata newState,
+        NovaDeciderProof calldata proof
+    ) private view {
+        try verifier.verifyDeciderProof(
+            newState.index - old.index,
+            [uint256(old.index), old.hashChain, old.root],
+            [uint256(newState.index), newState.hashChain, newState.root],
+            proof.challenge,
+            proof.runningCmE,
+            proof.cmT,
+            proof.runningCmW,
+            proof.incomingCmW,
+            proof.proof
+        ) {}
+        catch {
+            revert InvalidProof();
+        }
     }
 
     // ---- emergency -----------------------------------------------------------------------------

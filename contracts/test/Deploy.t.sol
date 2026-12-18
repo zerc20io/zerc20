@@ -7,6 +7,7 @@ import {IAccessManager} from "@openzeppelin/contracts/access/manager/IAccessMana
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import {AttesterRegistry} from "../src/AttesterRegistry.sol";
 import {Blocklist} from "../src/Blocklist.sol";
 import {CommitmentLedger} from "../src/CommitmentLedger.sol";
 import {DepositAddressFactory} from "../src/DepositAddress.sol";
@@ -77,7 +78,11 @@ contract DeployTest is Test {
         assertEq(address(verifier.rageExitVerifier()), d.rageExitVerifier);
         assertEq(address(verifier.mergeVerifier()), d.mergeVerifier);
         assertEq(verifier.aspPublisher(), d.deployer);
-        assertTrue(verifier.isAttester(d.deployer));
+        AttesterRegistry registry = AttesterRegistry(d.attesterRegistry);
+        assertEq(address(verifier.registry()), d.attesterRegistry);
+        assertEq(address(ledger.registry()), d.attesterRegistry);
+        assertEq(address(registry.validator()), d.nitroValidator);
+        assertTrue(registry.isAttester(d.deployer));
 
         assertEq(address(DepositAddressFactory(d.depositAddressFactory).registry()), d.factory);
 
@@ -105,12 +110,13 @@ contract DeployTest is Test {
         assertEq(m.getTargetFunctionRole(d.factory, ZERC20Factory.setTokenMetadata.selector), OPERATOR);
         assertEq(m.getTargetFunctionRole(d.blocklist, Blocklist.setBlocked.selector), OPERATOR);
         assertEq(m.getTargetFunctionRole(d.ledger, CommitmentLedger.setGuardian.selector), OPERATOR);
+        assertEq(m.getTargetFunctionRole(d.attesterRegistry, AttesterRegistry.allowImage.selector), OPERATOR);
 
         assertEq(m.getTargetFunctionRole(d.verifier, Verifier.pause.selector), PAUSER);
         assertEq(m.getTargetFunctionRole(d.verifier, Verifier.pauseToken.selector), PAUSER);
         assertEq(m.getTargetFunctionRole(d.ledger, CommitmentLedger.enterEmergency.selector), PAUSER);
         assertEq(m.getTargetFunctionRole(d.verifier, Verifier.revokeAspPublisher.selector), PAUSER);
-        assertEq(m.getTargetFunctionRole(d.verifier, Verifier.revokeAttester.selector), PAUSER);
+        assertEq(m.getTargetFunctionRole(d.attesterRegistry, AttesterRegistry.revokeImage.selector), PAUSER);
 
         // everything that changes code, resumes, or decides who attests or approves stays the admin's
         address[5] memory owned = _owned(d);
@@ -122,7 +128,6 @@ contract DeployTest is Test {
         assertEq(m.getTargetFunctionRole(d.ledger, CommitmentLedger.recover.selector), ADMIN);
         assertEq(m.getTargetFunctionRole(d.verifier, Verifier.unpause.selector), ADMIN);
         assertEq(m.getTargetFunctionRole(d.verifier, Verifier.unpauseToken.selector), ADMIN);
-        assertEq(m.getTargetFunctionRole(d.verifier, Verifier.addAttester.selector), ADMIN);
         assertEq(m.getTargetFunctionRole(d.verifier, Verifier.setAspPublisher.selector), ADMIN);
         assertEq(m.getTargetFunctionRole(d.verifier, Verifier.setJoinSplitVerifier.selector), ADMIN);
         assertEq(m.getTargetFunctionRole(d.verifier, Verifier.setRageExitVerifier.selector), ADMIN);
@@ -153,7 +158,6 @@ contract DeployTest is Test {
         _expectDenied(
             m, op, d.ledger, abi.encodeCall(CommitmentLedger.recover, (0, Protocol.EMPTY_ROOT, ledger.rootVerifier()))
         );
-        _expectDenied(m, op, d.verifier, abi.encodeCall(Verifier.addAttester, (op)));
         _expectDenied(m, op, d.verifier, abi.encodeCall(Verifier.setAspPublisher, (op)));
         _expectDenied(m, op, d.verifier, abi.encodeCall(OwnableUpgradeable.transferOwnership, (op)));
 
@@ -200,7 +204,7 @@ contract DeployTest is Test {
         Deploy.Deployment memory d = _deploy("test.a");
         AccessManager m = AccessManager(d.accessManager);
         CommitmentLedger ledger = CommitmentLedger(d.ledger);
-        address newImpl = address(new Verifier());
+        address newImpl = address(new Verifier(AttesterRegistry(d.attesterRegistry)));
 
         vm.startPrank(d.deployer);
         m.execute(d.verifier, abi.encodeCall(UUPSUpgradeable.upgradeToAndCall, (newImpl, "")));
@@ -292,7 +296,11 @@ contract DeployTest is Test {
         assertEq(b.rootVerifier, a.rootVerifier);
         assertEq(b.mergeVerifier, a.mergeVerifier);
         assertEq(b.joinSplitVerifier, a.joinSplitVerifier);
-        assertEq(b.verifierImpl, a.verifierImpl);
+        assertEq(b.factoryImpl, a.factoryImpl);
+        assertEq(b.attesterRegistryImpl, a.attesterRegistryImpl);
+        // the Verifier's and the ledger's code name their own instance's registry
+        assertNotEq(b.verifierImpl, a.verifierImpl);
+        assertNotEq(b.ledgerImpl, a.ledgerImpl);
         assertNotEq(b.accessManager, a.accessManager);
         assertNotEq(b.verifier, a.verifier);
         assertEq(address(CommitmentLedger(b.ledger).rootVerifier()), a.rootVerifier);

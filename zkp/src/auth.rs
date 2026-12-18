@@ -102,8 +102,9 @@ pub fn verify(key: &AuthKey, message: Fr, signature: &Signature) -> bool {
     EdwardsProjective::generator() * signature.s == key.mul_bigint(c.into_bigint()) + signature.r
 }
 
-/// What the owner of a transact's inputs signs: its statement's EIP-712 struct hash, which the attester signs too.
-pub fn transact_message(struct_hash: [u8; 32]) -> Fr {
+/// What an owner signs of a statement the attester signs too, a transact or a rage exit: its EIP-712 struct hash,
+/// which holds the statement's type, so a signature on one statement is none on another.
+pub fn statement_message(struct_hash: [u8; 32]) -> Fr {
     let (hi, lo) = struct_hash.split_at(16);
     domain_hash(
         &POSEIDON3,
@@ -242,7 +243,7 @@ mod tests {
             let hex = m["struct_hash"].as_str().unwrap().trim_start_matches("0x");
             let hash: [u8; 32] =
                 std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
-            assert_eq!(transact_message(hash), dec(&m["message"]));
+            assert_eq!(statement_message(hash), dec(&m["message"]));
         }
         for m in v["auth_messages"]["merge"].as_array().unwrap() {
             let f = |k: &str| dec(&m[k]);

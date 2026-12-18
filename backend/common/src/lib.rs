@@ -4,6 +4,7 @@
 mod append;
 mod chainalysis;
 pub mod contracts;
+pub mod enclave;
 mod fees;
 pub mod fields;
 mod indexer;

@@ -1,0 +1,10 @@
+# Everything but what an enclave is built from: nothing else in the repository reaches the build, so nothing else
+# moves the PCR0. zkp's tests are there because its manifest names them.
+*
+!Cargo.toml
+!zkp/Cargo.toml
+!zkp/src
+!zkp/tests
+!backend/attester/proto
+!backend/enclave
+**/target

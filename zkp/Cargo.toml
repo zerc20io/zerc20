@@ -18,7 +18,7 @@ parallel = [
 
 [dependencies]
 ark-bn254 = { version = "=0.6.0", default-features = false, features = ["curve"] }
-ark-crypto-primitives = { version = "=0.6.0", default-features = false, features = ["crh", "sponge", "constraints"] }
+ark-crypto-primitives = { version = "=0.6.1", default-features = false, features = ["crh", "sponge", "constraints"] }
 ark-ec = { version = "=0.6.0", default-features = false }
 ark-ed-on-bn254 = { version = "=0.6.0", default-features = false, features = ["r1cs"] }
 ark-ff = { version = "=0.6.0", default-features = false }
@@ -44,7 +44,7 @@ sonobe-snarks = { git = "https://github.com/kbizikav/sonobe", rev = "10c8d4d7099
 thiserror = "=2.0.21"
 
 [dev-dependencies]
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 # Minutes long, so it runs by name only (`--test nova_ivc -- --ignored`). In a bare cargo test it would only be built,
 # and with it, as for any integration test, the package's binaries, all at opt-level 3.

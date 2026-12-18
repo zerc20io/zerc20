@@ -3,22 +3,23 @@
 Watches each chain's protocol and posts to Slack when something needs a person. It holds no key and
 sends nothing on chain: acting is the nodes' job (the root-prover enters an emergency itself), or a
 person's. One instance watches every chain in `CHAINS` (`backend/README.md`), each through
-its own indexer and ASP. A deployment runs it on the sentinel, a host apart from the nodes it
+its own indexer, ASP and attester. A deployment runs it on the sentinel, a host apart from the nodes it
 watches. `--once` checks each of them once.
 
 ## What it reports
 
-| alert         | level    | when                                                                                                                         |
-| ------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| a forged root | critical | the indexer's `/status.mismatch`: a proved root it does not derive. Ended by the admin's `recover` (`contracts/README.md`)   |
-| an emergency  | critical | the ledger's `bound()` is set: no root above it is accepted, none is proved. Resolved by a recovery                          |
-| the indexer   | critical | `/status` does not answer, or the indexer says it is stalled                                                                 |
-| roots stop    | warning  | no root proved for `ROOT_STALE_SECS` while commitments wait (not in an emergency, which says so already)                     |
-| the ASP stops | warning  | no decision for `ASP_STALE_SECS` while final commitments wait, or its latest root not on chain for that long                 |
-| Chainalysis   | warning  | the ASP finds Chainalysis down for 5 min, so the Blocklist alone screens. Once per network, by the first chain in `CHAINS`   |
-| low balance   | warning  | a node account (`WATCH_ADDRESSES`) holds less than a quarter of `TOP_UP_TO`                                                  |
-| a failed read | warning  | the ledger, the ASP, a balance or the governance events cannot be read: never taken as healthy                               |
-| governance    | critical | once per event: a call scheduled on the AccessManager, a role granted, or a protocol contract or the tokens' beacon upgraded |
+| alert         | level    | when                                                                                                                                                                                                 |
+| ------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a forged root | critical | the indexer's `/status.mismatch`: a proved root it does not derive. Ended by the admin's `recover` (`contracts/README.md`)                                                                           |
+| an emergency  | critical | the ledger's `bound()` is set: no root above it is accepted, none is proved. Resolved by a recovery                                                                                                  |
+| the indexer   | critical | `/status` does not answer, or the indexer says it is stalled                                                                                                                                         |
+| roots stop    | warning  | no root proved for `ROOT_STALE_SECS` while commitments wait (not in an emergency, which says so already)                                                                                             |
+| the ASP stops | warning  | no decision for `ASP_STALE_SECS` while final commitments wait, or its latest root not on chain for that long                                                                                         |
+| the attester  | critical | its enclave signs with a key the chain's registry does not hold, as after a restart, or it does not answer: no spend, exit or root goes through until `backend/attester/scripts/register.sh` has run |
+| Chainalysis   | warning  | the ASP finds Chainalysis down for 5 min, so the Blocklist alone screens. Once per network, by the first chain in `CHAINS`                                                                           |
+| low balance   | warning  | a node account (`WATCH_ADDRESSES`) holds less than a quarter of `TOP_UP_TO`                                                                                                                          |
+| a failed read | warning  | the ledger, the ASP, a balance or the governance events cannot be read: never taken as healthy                                                                                                       |
+| governance    | critical | once per event: a call scheduled on the AccessManager, a role granted, a protocol contract or the tokens' beacon upgraded, or an attester image allowed or revoked                                   |
 
 ## Why it looks like this
 
@@ -57,10 +58,11 @@ watches. `--once` checks each of them once.
 - Upgrades, verifier swaps and `recover` wait out the admin's delay so that people can look first: a scheduled call is
   reported with when it can run, and a grant or an upgrade with who or what.
 - Logs are read up to the final block, so a reorg cannot add one behind the cursor.
-- The cursor, one file per deployment in `DATA_DIR` (named by the chain id and the ledger, whose address is the same
-  on every chain), is saved once Slack has taken what was read: a restart reads again from there, and at worst
-  reports an event twice.
+- The cursor, a file in `DATA_DIR` named by the chain id and the ledger (whose address is the same on every chain),
+  is saved once Slack has taken what was read: a restart reads again from there, and at worst reports an event twice.
 - Without a cursor, it reads from `START_BLOCK`, so its first start reports the deployment's own grants and upgrades.
+- The attester registry has a cursor of its own, read from `REGISTRY_START_BLOCK`: a registry may join a deployment
+  later, when the deployment's cursor is past the images the registry allows from its start.
 
 **Each check is a pure function** (`src/checks.rs`, `src/notify.rs`), so it is tested without a chain.
 
@@ -69,10 +71,11 @@ watches. `--once` checks each of them once.
 | env                                           |                                                                                             |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | `CHAIN`                                       | its name in messages                                                                        |
-| `RPC_URL`, `VERIFIER`                         | the ledger, the AccessManager and the factory from the Verifier                             |
+| `RPC_URL`, `VERIFIER`                         | the ledger, the attester registry, the AccessManager and the factory from the Verifier      |
 | `DEPOSIT_ADDRESS_FACTORY`, `START_BLOCK`      | the deployment's, for its governance events                                                 |
+| `REGISTRY_START_BLOCK`                        | the attester registry's first block, where later than `START_BLOCK` (the default)           |
 | `DATA_DIR`                                    | where the governance cursor is kept                                                         |
-| `INDEXER_URL`, `ASP_URL`                      | the origins, not the CDN                                                                    |
+| `INDEXER_URL`, `ASP_URL`, `ATTESTER_URL`      | the origins, not the CDN                                                                    |
 | `SLACK_WEBHOOK_URL`                           | an incoming webhook; without one, messages only go to the log                               |
 | `WATCH_ADDRESSES`                             | `name=0x…,…`: the node accounts that pay gas                                                |
 | `TOP_UP_TO`                                   | wei: the treasurer's, on this chain; needed with `WATCH_ADDRESSES`                          |

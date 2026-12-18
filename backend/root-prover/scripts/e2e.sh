@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# E2E: anvil + Postgres + indexer + root-prover on contracts/script/IndexerFixture.s.sol events, with the real
-# RootDeciderVerifier and the keys in zkp/artifacts/root (`npm run artifacts:setup -- root` in zkp/, the setup the
-# verifier was rendered from). Checks: the ledger accepts a proof from genesis, one from the middle of a chunk and
+# E2E: anvil + Postgres + indexer + an attester host in development mode + root-prover on
+# contracts/script/IndexerFixture.s.sol events, with the real RootDeciderVerifier and the keys in zkp/artifacts/root
+# (`npm run artifacts:setup -- root` in zkp/, the setup the verifier was rendered from). The attester signs as the
+# fixture's deployer, which the fixture registers. Checks: the ledger accepts a proof from genesis, one from the middle of a chunk and
 # one of a single step (Nova's first fold has a dummy running instance), and the indexer derives the same roots; an
 # idle prover reserves nothing. About two minutes: loading the prover key takes ~7 s and each decider proof ~20 s.
 source "$(dirname "$0")/../../indexer/scripts/common.sh"
@@ -10,6 +11,7 @@ source "$(dirname "$0")/../../indexer/scripts/common.sh"
 PROVER=0x90F79bf6EB2c4f870365E785982E1f101E93b906
 PROVER_KEY=0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6
 IDX=localhost:3100
+ATTESTER=127.0.0.1:3101
 export REAL_ROOT_VERIFIER=1
 
 idx() { curl -sf "$IDX/status" | jq -r "$1"; }
@@ -27,7 +29,7 @@ wait_proved() {
 }
 
 [ -f zkp/artifacts/root/root_decider_pk.bin ] || fail "no keys in zkp/artifacts/root: npm run artifacts:setup -- root"
-cargo build -q --release -p zerc20-indexer -p zerc20-root-prover
+cargo build -q --release -p zerc20-indexer -p zerc20-root-prover -p zerc20-attester
 start_postgres
 start_anvil
 fixture "deploy()"
@@ -37,8 +39,11 @@ mine 100 # all final
 start e2e_root 3100 "$ANVIL"
 wait_synced e2e_root 3100
 : >"$LOGS/root-prover.log"
-env RPC_URL="$ANVIL" LEDGER="$LEDGER" INDEXER_URL="http://$IDX" PRIVATE_KEY=$PROVER_KEY PROVE_SECS=1 \
-  target/release/zerc20-root-prover >>"$LOGS/root-prover.log" 2>&1 &
+env RPC_URL="$ANVIL" REGISTRY="$(jq -r .registry contracts/deployments/indexer-fixture.json)" \
+  DEV_SIGNING_KEY="$PRIVATE_KEY" LISTEN=$ATTESTER target/release/zerc20-attester >"$LOGS/attester.log" 2>&1 &
+pids+=($!)
+env RPC_URL="$ANVIL" LEDGER="$LEDGER" INDEXER_URL="http://$IDX" ATTESTER_URL="http://$ATTESTER" PRIVATE_KEY=$PROVER_KEY \
+  PROVE_SECS=1 ATTEST_COMMITMENTS=3 target/release/zerc20-root-prover >>"$LOGS/root-prover.log" 2>&1 &
 PP=$!
 pids+=("$PP")
 

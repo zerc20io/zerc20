@@ -4,10 +4,11 @@ import Mathlib.Data.Finsupp.Basic
 /-!
 # The contracts
 
-`ZERC20`, `CommitmentLedger` and `Verifier`, one Lean function per Solidity function under the same
-name. Each returns `none` exactly where the Solidity function reverts; consecutive `require`s are
-merged into one `guard`, which reverts in the same cases. Every action is atomic: each function makes its external calls last (the
-underlying's transfer), and all of them are `nonReentrant`.
+`ZERC20`, `CommitmentLedger`, `AttesterRegistry` and `Verifier`, one Lean function per Solidity
+function under the same name. Each returns `none` exactly where the Solidity function reverts;
+consecutive `require`s are merged into one `guard`, which reverts in the same cases. Every action is
+atomic: each function makes its external calls last (the underlying's transfer), and all of them are
+`nonReentrant`.
 
 A proof verifier accepts exactly the statements its circuit's constraints can satisfy, so an action
 carries the witness that knowledge soundness extracts, and the contract step checks the circuit's
@@ -105,9 +106,15 @@ structure VerifierSt where
   aspPublisher : Addr
   aspEpoch : ℕ
   aspRootEpoch : ℕ → ℕ
-  attesters : Set Addr
   fees : ℕ → FeeSch
   accrued : ℕ → Addr → ℕ
+
+/-- `AttesterRegistry`'s storage. An image is the hash of its PCR0. -/
+structure RegistrySt where
+  /-- The images whose enclaves sign. -/
+  images : Set ℕ
+  /-- The image each registered key's enclave runs; zero for a key never registered. -/
+  imageOf : Addr → ℕ
 
 structure Ghost where
   /-- The opening of the note at each ledger index, from the witness that committed it. -/
@@ -122,6 +129,7 @@ structure State where
   tokens : ℕ → Option TokenSt
   ledger : LedgerSt
   verifier : VerifierSt
+  registry : RegistrySt
   blocked : Set Addr
   ghost : Ghost
 
@@ -145,9 +153,10 @@ def State.init (publisher : Addr) : State where
       aspPublisher := publisher
       aspEpoch := 1
       aspRootEpoch := fun _ => 0
-      attesters := ∅
       fees := fun _ => FeeSch.none
       accrued := fun _ _ => 0 }
+  -- The images `initialize` allows are `allowImage` steps of the run.
+  registry := ⟨∅, fun _ => 0⟩
   blocked := ∅
   ghost := ⟨fun _ => none, [], []⟩
 
@@ -186,7 +195,32 @@ def provedRoots (i : ℕ) (ρ : F) : Prop := i ≤ s.ledger.bound ∧ s.inEra i 
 /-- `Verifier.aspRootAccepted`. -/
 def aspAccepted (a : ℕ) : Prop := s.verifier.aspRootEpoch a = s.verifier.aspEpoch
 
+/-- `AttesterRegistry.isAttester`. -/
+def isAttester (a : Addr) : Prop := s.registry.imageOf a ∈ s.registry.images
+
 end State
+
+/-! ## AttesterRegistry -/
+
+/-- The EIP-712 attestations attesters give, one per statement: arbitrary for safety, assumed for
+liveness. `AttesterRegistry.check` accepts a statement from an attester that gives it. -/
+structure Attest where
+  transact : Addr → JS.Pub → Prop
+  merge : Addr → ℕ → F → ℕ → F → ℕ → ℕ → List F → Prop
+  rageExit : Addr → RE.Pub → Prop
+  rootTransition : Addr → RootSt → RootSt → Prop
+
+namespace AttesterRegistry
+
+/-- `register`, by anyone, with the key and the image an attestation document names. Which
+documents the contract takes is left out: any key registers for an allowed image, which only gives
+the adversary more attesters. -/
+def register (attester : Addr) (image : ℕ) (s : State) : Option State := do
+  guard (image ∈ s.registry.images)
+  pure { s with registry := { s.registry with
+    imageOf := Function.update s.registry.imageOf attester image } }
+
+end AttesterRegistry
 
 /-! ## CommitmentLedger -/
 
@@ -224,15 +258,18 @@ def checkpointBefore (end_ prev : ℕ) (commits : List (List ℕ)) (s : State) :
   pure { s with ledger := { s.ledger with
     checkpoints := Function.update s.ledger.checkpoints start prev } }
 
-/-- `proveRootTransition`, with `ws` the steps extracted from the accepted Nova proof: an accepted
-decider call chains the root spec from the old state to the new (`decider_sound`). -/
-def proveRootTransition (new : RootSt) (ws : List Root.Wit) (s : State) : Option State := do
+/-- `proveRootTransition`, with `attester` the key `attestation` recovers to and `ws` the steps
+extracted from the accepted Nova proof: an accepted decider call chains the root spec from the old
+state to the new (`decider_sound`). -/
+def proveRootTransition (A : Attest) (new : RootSt) (attester : Addr) (ws : List Root.Wit)
+    (s : State) : Option State := do
   guard (new.index ≤ TREE_SIZE ∧ new.chain < AMOUNT_BOUND)
   guard (s.ledger.bound = NO_BOUND)
   let old := s.ledger.rootState
   guard (old.index < new.index)
   let c ← s.hashChainAt new.index
   guard (c = new.chain)
+  guard (s.isAttester attester ∧ A.rootTransition attester old new)
   guard (ws.length = new.index - old.index ∧
     Chain (Root.Spec h) ⟨old.index, old.chain, old.root⟩ ws ⟨new.index, new.chain, new.root⟩)
   pure { s with ledger := { s.ledger with
@@ -324,11 +361,6 @@ def donate (t v : ℕ) (s : State) : Option State := do
 
 /-! ## Verifier -/
 
-/-- The EIP-712 attestations attesters give: arbitrary for safety, assumed for liveness. -/
-structure Attest where
-  transact : Addr → JS.Pub → Prop
-  merge : Addr → ℕ → F → ℕ → F → ℕ → ℕ → List F → Prop
-
 namespace Verifier
 
 /-- `FeeSchedule.quote`: the rate of the last tier the amount reaches, on the whole amount. -/
@@ -391,7 +423,7 @@ structure TransactOK (A : Attest) (req : TransactReq) (w : JS.Wit) (s : State) :
   nfs : req.pub.nf0 ≠ req.pub.nf1 ∧ req.pub.nf0 ∉ s.verifier.used ∧ req.pub.nf1 ∉ s.verifier.used
   leg : if req.pub.amount = 0 then req.pub.recipient = 0 ∧ req.pub.intent = 0
     else req.pub.recipient ≠ 0 ∧ (req.pub.intent = 0 ∨ req.pub.intent.val = E.unwrapIntent)
-  attested : req.attester ∈ s.verifier.attesters ∧ A.transact req.attester req.pub
+  attested : s.isAttester req.attester ∧ A.transact req.attester req.pub
   proof : JS.Spec h req.pub w
 
 /-- `transact`. -/
@@ -446,7 +478,7 @@ structure MergeOK (A : Attest) (req : MergeReq) (ws : List Merge.Wit) (s : State
   asp : s.aspAccepted req.asp
   nfs : req.nullifiers ≠ [] ∧ ∀ nf ∈ req.nullifiers, nf ∉ s.verifier.used
   feeLeg : req.fee = 0 ↔ req.feeRecipient = 0
-  attested : req.attester ∈ s.verifier.attesters ∧
+  attested : s.isAttester req.attester ∧
     A.merge req.attester req.token req.root req.asp req.noteHash req.fee req.feeRecipient
       req.nullifiers
   proof : ws.length = req.nullifiers.length ∧ Chain (Merge.Spec h) (req.z0 h E) ws (req.zi h E)
@@ -466,6 +498,7 @@ structure RageReq where
   prev : ℕ
   commits : List (List ℕ)
   nf : F
+  attester : Addr
 
 /-- The position of the deposit a rage exit refunds: the first of its segment. -/
 def RageReq.index (req : RageReq) : ℕ := req.checkpointIndex - req.commits.length
@@ -474,14 +507,15 @@ def RageReq.index (req : RageReq) : ℕ := req.checkpointIndex - req.commits.len
 def decode (f0 : ℕ) : ℕ × ℕ := (f0 / 2 ^ 32 % 2 ^ 32, f0 % 2 ^ 32)
 
 /-- `rageExit`: the deposit is authenticated on the hash chain; the Groth16 verifier refuses a public
-signal outside the field. -/
-def rageExit (req : RageReq) (w : RE.Wit) (s : State) : Option State := do
+signal outside the field, and an attester signs the signals the proof is checked against. -/
+def rageExit (A : Attest) (req : RageReq) (w : RE.Wit) (s : State) : Option State := do
   guard (s.verifier.paused = false ∧ ∀ c ∈ req.commits, c.length = 4 ∧ ∀ v ∈ c, v < UINT256)
   let index ← CommitmentLedger.verifySegment h req.checkpointIndex req.prev req.commits s
   let deposit := req.commits.headD []
   let t := (decode (deposit.getD 0 0)).2
+  let x : RE.Pub := ⟨req.nf, E.chainId, index, deposit.getD 2 0⟩
   guard ((decode (deposit.getD 0 0)).1 = TRANSFER_TAG ∧ token t s ∧ deposit.getD 2 0 < r ∧
-    RE.Spec h ⟨req.nf, E.chainId, index, deposit.getD 2 0⟩ w)
+    (s.isAttester req.attester ∧ A.rageExit req.attester x) ∧ RE.Spec h x w)
   let s ← spend [req.nf] s
   let s ← ZERC20.payOut h E t (deposit.getD 1 0 % ADDRESS_BOUND) (deposit.getD 3 0) false s
   pure (recordSpent [index] s)
@@ -524,7 +558,7 @@ inductive AdminOp
   | pauseToken (t : ℕ) | unpauseToken (t : ℕ)
   | setBlocked (a : Addr) (b : Bool)
   | setFee (t : ℕ) (fs : FeeSch)
-  | setAttester (a : Addr) (b : Bool)
+  | allowImage (image : ℕ) | revokeImage (image : ℕ)
   | setAspPublisher (p : Addr)
   | enterEmergency (b : ℕ)
   | recover (index : ℕ) (root : F)
@@ -549,10 +583,11 @@ def AdminOp.exec : AdminOp → State → Option State
     let charges ← Verifier.validFees fs
     guard (charges → fs.recipient ∉ s.blocked)
     pure { s with verifier := { s.verifier with fees := Function.update s.verifier.fees t fs } }
-  | .setAttester a b, s => do
-    guard (b → a ≠ 0)
-    pure { s with verifier := { s.verifier with
-      attesters := if b then insert a s.verifier.attesters else s.verifier.attesters \ {a} } }
+  -- The contract's checks of the PCR0 are left out, which only lets the owner allow more.
+  | .allowImage image, s =>
+    some { s with registry := { s.registry with images := insert image s.registry.images } }
+  | .revokeImage image, s =>
+    some { s with registry := { s.registry with images := s.registry.images \ {image} } }
   | .setAspPublisher p, s =>
     some { s with verifier := { s.verifier with
       aspPublisher := p, aspEpoch := s.verifier.aspEpoch + 1 } }
@@ -571,12 +606,13 @@ inductive Action
   | donate (t v : ℕ)
   | reserveHashChain
   | checkpointBefore (end_ prev : ℕ) (commits : List (List ℕ))
-  | proveRoot (new : RootSt) (ws : List Root.Wit)
+  | proveRoot (new : RootSt) (attester : Addr) (ws : List Root.Wit)
   | transact (req : Verifier.TransactReq) (w : JS.Wit)
   | merge (req : Verifier.MergeReq) (ws : List Merge.Wit)
   | rageExit (req : Verifier.RageReq) (w : RE.Wit)
   | publishAspRoot (caller : Addr) (a : ℕ)
   | claimFees (t : ℕ) (recipient : Addr)
+  | register (attester : Addr) (image : ℕ)
   /-- The owner signs a merge message. -/
   | sign (m : F)
   | admin (op : AdminOp)
@@ -588,12 +624,13 @@ def exec (A : Attest) : Action → State → Option State
   | .donate t v, s => donate t v s
   | .reserveHashChain, s => CommitmentLedger.reserveHashChain s
   | .checkpointBefore e p cs, s => CommitmentLedger.checkpointBefore h e p cs s
-  | .proveRoot new ws, s => CommitmentLedger.proveRootTransition h new ws s
+  | .proveRoot new att ws, s => CommitmentLedger.proveRootTransition h A new att ws s
   | .transact req w, s => Verifier.transact h E A req w s
   | .merge req ws, s => Verifier.merge h E A req ws s
-  | .rageExit req w, s => Verifier.rageExit h E req w s
+  | .rageExit req w, s => Verifier.rageExit h E A req w s
   | .publishAspRoot c a, s => Verifier.publishAspRoot c a s
   | .claimFees t rc, s => Verifier.claimFees h E t rc s
+  | .register a image, s => AttesterRegistry.register a image s
   | .sign m, s => some { s with ghost := { s.ghost with signed := s.ghost.signed ++ [m] } }
   | .admin op, s => op.exec s
 

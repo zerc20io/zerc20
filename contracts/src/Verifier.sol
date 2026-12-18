@@ -5,13 +5,12 @@ import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Ini
 import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
-import {EIP712Upgradeable} from "@openzeppelin/contracts-upgradeable/utils/cryptography/EIP712Upgradeable.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {IMergeDeciderVerifier, NovaDeciderProof} from "./interfaces/INovaDeciderVerifier.sol";
 import {Groth16Proof, IJoinSplitVerifier, IRageExitVerifier} from "./interfaces/IPrivateProofVerifier.sol";
 import {ITokenRegistry} from "./interfaces/ITokenRegistry.sol";
 import {ITokenStop} from "./interfaces/ITokenStop.sol";
+import {AttesterRegistry} from "./AttesterRegistry.sol";
 import {CommitmentLedger} from "./CommitmentLedger.sol";
 import {ZERC20} from "./ZERC20.sol";
 import {FeeSchedule} from "./libs/FeeSchedule.sol";
@@ -21,9 +20,10 @@ import {Protocol} from "./libs/Protocol.sol";
 /// @dev UUPS proxy; future implementations must retain this namespace. Upgrades are owner-only.
 /// @notice Verifies JoinSplit, Rage Exit and Merge proofs, spends nullifiers, mints public withdrawals,
 ///         and appends output notes. Public-signal order is outputs first, exactly as emitted by Circom.
-///         Transact and merge also need an EIP-712 attestation of the same statement from an attester
-///         (a TEE that re-checks the witness), so a circuit soundness bug alone cannot move funds. Rage
-///         exit stays permissionless as the escape hatch.
+///         Each also needs an EIP-712 attestation of the same statement from an attester (an enclave that
+///         re-checks the witness), so a broken proof system alone cannot move funds. A rage exit needs one too:
+///         a forged one mints its refund, as often as it names a fresh nullifier. It stays the escape hatch
+///         because anyone can run an attester (`AttesterRegistry`).
 contract Verifier layout at erc7201("zerc20.storage.Verifier")
     is
     Initializable,
@@ -31,12 +31,12 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
     PausableUpgradeable,
     ReentrancyGuardTransient,
     UUPSUpgradeable,
-    EIP712Upgradeable,
     ITokenStop
 {
     using FeeSchedule for FeeSchedule.Schedule;
 
-    /// @dev EIP-712 statements an attester signs: exactly the public statement of each proof.
+    /// @dev EIP-712 statements an attester signs, in the registry's domain: exactly the public statement of each
+    ///      proof.
     bytes32 private constant TRANSACT_TYPEHASH = keccak256(
         "Transact(uint256 tokenId,uint256 chainId,uint256 commitmentRoot,uint256 aspRoot,uint256 nullifier0,"
         "uint256 nullifier1,uint256 withdrawRecipient,uint256 withdrawAmount,uint256 withdrawIntent,uint256 noteHash1,"
@@ -46,6 +46,11 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
         "Merge(uint256 tokenId,uint256 chainId,uint256 commitmentRoot,uint256 aspRoot,uint256[] nullifiers,"
         "uint256 noteHash,uint256 fee,uint256 feeRecipient)"
     );
+    bytes32 private constant RAGE_EXIT_TYPEHASH =
+        keccak256("RageExit(uint256 nullifier,uint256 chainId,uint256 commitmentIndex,uint256 burnAddress)");
+
+    /// @custom:oz-upgrades-unsafe-allow state-variable-immutable
+    AttesterRegistry private immutable REGISTRY;
 
     struct TransactSignals {
         uint256 tokenId;
@@ -95,6 +100,8 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
         uint256[4][] commitments;
         uint256 nullifier;
         Groth16Proof proof;
+        // An attester's EIP-712 signature over the proof's public signals (`RageExit`).
+        bytes attestation;
     }
 
     /// @dev Complete project-owned storage. Append new fields at the end only.
@@ -114,8 +121,9 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
         // The root published last. Wallets prove against it, so every spend shows the same root.
         uint256 latestAspRoot;
         mapping(uint256 aspRoot => uint64 epoch) aspRootEpoch;
-        // Keys allowed to attest transact / merge statements (1-of-N).
-        mapping(address attester => bool) attesters;
+        // Holds a slot this implementation never reads, so that the fields after it stay where a proxy's storage
+        // has them.
+        mapping(address => bool) reserved;
         // Per-token stop of private operations (transact / rageExit / merge), and through `tokenStopped` of every
         // balance change of the token itself, fee claims included.
         mapping(uint32 tokenId => bool) tokenPaused;
@@ -129,7 +137,6 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
 
     event AspRootPublished(uint256 indexed aspRoot);
     event AspPublisherSet(address indexed publisher);
-    event AttesterSet(address indexed attester, bool allowed);
     event NullifierSpent(uint256 indexed nullifier);
     event Transacted(
         address indexed caller,
@@ -174,7 +181,6 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
     error DuplicateNullifier(uint256 nullifier);
     error EmptyMerge();
     error NotATransfer(uint64 index);
-    error UnauthorizedAttestation(address signer);
     error NonCanonicalRecipient(uint256 recipient);
     error UnsupportedWithdrawIntent(uint256 intent);
     error ZeroRecipient();
@@ -185,7 +191,9 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
     error AcceptsEmptyProof(address verifier);
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {
+    constructor(AttesterRegistry registry_) {
+        require(address(registry_) != address(0), ZeroAddress());
+        REGISTRY = registry_;
         _disableInitializers();
     }
 
@@ -200,7 +208,6 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
     ) external initializer {
         __Ownable_init(owner_);
         __Pausable_init();
-        __EIP712_init("zERC20 Verifier", "1");
 
         VerifierStorage storage $ = _verifierStorage;
         $.factory = factory_;
@@ -233,8 +240,9 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
         return _verifierStorage.rageExitVerifier;
     }
 
-    function isAttester(address account) external view returns (bool) {
-        return _verifierStorage.attesters[account];
+    /// @notice The attesters whose signature every proof needs beside it.
+    function registry() external view returns (AttesterRegistry) {
+        return REGISTRY;
     }
 
     function aspPublisher() external view returns (address) {
@@ -282,7 +290,7 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
         TransactSignals calldata s = request.publicSignals;
         ZERC20 token = _token(s.tokenId);
         _validate(request.rootIndex, s);
-        _checkAttestation(keccak256(abi.encode(TRANSACT_TYPEHASH, s)), request.attestation);
+        REGISTRY.check(keccak256(abi.encode(TRANSACT_TYPEHASH, s)), request.attestation);
         _verifyJoinSplit(request.proof, s);
 
         _spend(s.nullifier0);
@@ -315,7 +323,7 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
     function merge(MergeRequest calldata request) external nonReentrant whenNotPaused {
         ZERC20 token = _token(request.tokenId);
         _validate(request);
-        _checkAttestation(_mergeStatement(request), request.attestation);
+        REGISTRY.check(_mergeStatement(request), request.attestation);
         _verifyMerge(request, _nullifierChain(request.nullifiers));
 
         // Also rejects a nullifier repeated within the request.
@@ -337,7 +345,7 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
         );
     }
 
-    /// @notice Permissionless refund of a burn deposit, provable without the ASP or a proved root.
+    /// @notice Refund of a burn deposit to its sender, provable without the ASP or a proved root.
     function rageExit(RageExitRequest calldata request) external nonReentrant whenNotPaused {
         uint64 index =
             _verifierStorage.ledger.verifySegment(request.checkpointIndex, request.prevHashChain, request.commitments);
@@ -346,7 +354,9 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
         require(tag == Protocol.TRANSFER_TAG, NotATransfer(index));
         ZERC20 token = _token(tokenId);
         _checkField(request.nullifier);
-        _verifyRageExit(request.proof, [request.nullifier, block.chainid, index, deposit[2]]);
+        uint256[4] memory signals = [request.nullifier, block.chainid, index, deposit[2]];
+        REGISTRY.check(keccak256(abi.encode(RAGE_EXIT_TYPEHASH, signals)), request.attestation);
+        _verifyRageExit(request.proof, signals);
 
         _spend(request.nullifier);
 
@@ -446,22 +456,6 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
     function _requireRejectsEmptyProof(address verifier, bytes memory emptyProofCall) private view {
         (bool ok, bytes memory answer) = verifier.staticcall(emptyProofCall);
         require(!ok || (answer.length == 32 && !abi.decode(answer, (bool))), AcceptsEmptyProof(verifier));
-    }
-
-    // ---- attesters ----------------------------------------------------------------------------
-
-    /// @notice Allow an attester key.
-    function addAttester(address attester) external onlyOwner {
-        require(attester != address(0), ZeroAddress());
-        _verifierStorage.attesters[attester] = true;
-        emit AttesterSet(attester, true);
-    }
-
-    /// @notice Revoke an attester key, e.g. a leaked one; its outstanding signatures stop counting at once.
-    ///         Stop-only, so it can be instant.
-    function revokeAttester(address attester) external onlyOwner {
-        _verifierStorage.attesters[attester] = false;
-        emit AttesterSet(attester, false);
     }
 
     // ---- stop controls: stopping and resuming are separate so only stopping can be made instant ----
@@ -583,12 +577,6 @@ contract Verifier layout at erc7201("zerc20.storage.Verifier")
     }
 
     // ---- proofs: Groth16 public signals are outputs first, exactly as emitted by Circom --------
-
-    /// @dev Replay needs no nonce: every statement spends nullifiers, which spend only once.
-    function _checkAttestation(bytes32 structHash, bytes calldata signature) private view {
-        address signer = ECDSA.recover(_hashTypedDataV4(structHash), signature);
-        require(_verifierStorage.attesters[signer], UnauthorizedAttestation(signer));
-    }
 
     function _mergeStatement(MergeRequest calldata r) private view returns (bytes32) {
         return keccak256(

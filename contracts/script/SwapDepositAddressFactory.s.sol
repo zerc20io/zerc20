@@ -22,8 +22,6 @@ import {ProtocolDeployer} from "./ProtocolDeployer.sol";
 contract SwapDepositAddressFactory is Script, ProtocolDeployer {
     using stdJson for string;
 
-    error NotTheDeployer(address broadcaster, address deployer);
-
     function run() external {
         string memory file = string.concat(vm.projectRoot(), "/deployments/", vm.toString(block.chainid), ".json");
         // forge-lint: disable-next-line(unsafe-cheatcode) the deployment it swaps on
@@ -44,9 +42,7 @@ contract SwapDepositAddressFactory is Script, ProtocolDeployer {
         returns (DepositAddressFactory f, address implementation)
     {
         deploySalt = salt;
-        vm.startBroadcast();
-        (, deployer,) = vm.readCallers();
-        require(deployer == expectedDeployer, NotTheDeployer(deployer, expectedDeployer));
+        _broadcastAs(expectedDeployer);
         implementation = _code(type(DepositAddressFactory).creationCode);
         f = _depositAddressFactory(owner, registry, implementation);
         vm.stopBroadcast();

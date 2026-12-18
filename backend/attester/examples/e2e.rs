@@ -1,21 +1,24 @@
-//! Drives `scripts/e2e.sh` as a wallet would: makes notes and a burn deposit with known openings on the
-//! IndexerFixture deployment, proves the true root, then has the attester sign a transact and a merge and submits them,
-//! so the contract itself checks the signatures. The deployer key owns the fixture, signs its own attestations and
-//! publishes ASP roots.
+//! Drives `scripts/e2e.sh` as a wallet and a root prover would: makes notes and burn deposits with known openings on
+//! the IndexerFixture deployment, then has the attester sign the root transition, a transact, a merge and a rage exit
+//! and submits them, so the contracts themselves check the signatures. The deployer key owns the fixture, is one of
+//! its attesters and publishes ASP roots.
 use alloy::network::{Ethereum, EthereumWallet};
 use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::providers::{PendingTransactionBuilder, Provider, ProviderBuilder};
+use alloy::signers::SignerSync;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
+use alloy::sol_types::SolStruct;
 use alloy::transports::http::reqwest;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-use zerc20_attester::check::{
-    self, Input, JoinSplit, MergeWitness, Signature, merge_message, merge_outputs,
-    transact_message, transact_statement,
+use zerc20_attester_enclave::domain;
+use zerc20_attester_proto::check::{
+    self, Input, JoinSplit, MergeWitness, RageExitWitness, RootWitness, Signature, merge_message,
+    merge_outputs, rage_exit_message, rage_exit_statement, transact_message, transact_statement,
 };
-use zerc20_attester::{Merge, Transact, WITNESS, seal, sign};
+use zerc20_attester_proto::{Merge, RageExit, RootTransition, Transact, WITNESS, seal};
 use zerc20_common::contracts::ILedger::{self, RootState};
 use zerc20_common::contracts::{
     Groth16Proof, IVerifier, MergeRequest, NovaDeciderProof, TransactRequest, TransactSignals,
@@ -30,8 +33,27 @@ use zerc20_zkp::tree::{TREE_HEIGHT, merkle_path};
 // what only this test calls, on the IndexerFixture its deployer owns
 sol! {
     #[sol(rpc)]
-    interface IVerifierAdmin {
-        function addAttester(address attester) external;
+    interface IRegistry {
+        function register(bytes attestationTbs, bytes signature, bytes hints) external returns (address);
+    }
+    // The fixture's verifiers take any proof, so this one's fields stay zero.
+    #[derive(Default)]
+    struct ExitProof {
+        uint256[2] pA;
+        uint256[2][2] pB;
+        uint256[2] pC;
+    }
+    struct RageExitRequest {
+        uint64 checkpointIndex;
+        uint256 prevHashChain;
+        uint256[4][] commitments;
+        uint256 nullifier;
+        ExitProof proof;
+        bytes attestation;
+    }
+    #[sol(rpc)]
+    interface IExit {
+        function rageExit(RageExitRequest request) external;
     }
     #[sol(rpc)]
     interface ITokenRegistry {
@@ -69,73 +91,49 @@ impl Attester {
             .await?)
     }
 
-    /// The status and body of a request for an attestation.
+    /// The status and body of a request for an attestation, whose witness is sealed unless it is a root's.
     async fn post(
         &self,
         path: &str,
         statement: &impl serde::Serialize,
-        witness: &[u8],
+        witness: Value,
     ) -> Result<(u16, String)> {
-        let key: Bytes = serde_json::from_value(self.get().await?["publicKey"].clone())?;
-        let body = json!({ "statement": statement, "witness": seal(WITNESS, &key, witness)? });
         let r = self
             .http
             .post(format!("{}{path}", self.url))
-            .json(&body)
+            .json(&json!({ "statement": statement, "witness": witness }))
             .send()
             .await?;
         Ok((r.status().as_u16(), r.text().await?))
     }
 
-    /// Like `post`, once the attester has caught up with the root.
-    async fn post_known(
-        &self,
-        path: &str,
-        statement: &impl serde::Serialize,
-        witness: &[u8],
-    ) -> Result<(u16, String)> {
-        let start = Instant::now();
-        loop {
-            let (status, body) = self.post(path, statement, witness).await?;
-            if status != 400
-                || !body.contains("not a root the indexer derived")
-                || start.elapsed() > WAIT
-            {
-                return Ok((status, body));
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+    async fn sealed(&self, witness: &[u8]) -> Result<Value> {
+        let key: Bytes = serde_json::from_value(self.get().await?["publicKey"].clone())?;
+        Ok(json!(seal(WITNESS, &key, witness)?))
     }
 
     async fn attest(
         &self,
         path: &str,
         statement: &impl serde::Serialize,
-        witness: &[u8],
+        witness: Value,
     ) -> Result<Bytes> {
-        let (status, body) = self.post_known(path, statement, witness).await?;
+        let (status, body) = self.post(path, statement, witness).await?;
         ensure!(status == 200, "{path} {status}: {body}");
         let v: Value = serde_json::from_str(&body)?;
         Ok(serde_json::from_value(v["attestation"].clone())?)
     }
 
-    async fn expect(
+    async fn refuses(
         &self,
         path: &str,
         statement: &impl serde::Serialize,
-        witness: &[u8],
-        want: u16,
+        witness: Value,
         what: &str,
     ) -> Result<()> {
-        let (status, body) = match want {
-            400 => self.post(path, statement, witness).await?,
-            _ => self.post_known(path, statement, witness).await?,
-        };
-        ensure!(
-            status == want,
-            "{what}: expected {want}, got {status}: {body}"
-        );
-        println!("ok: {what} -> {status}");
+        let (status, body) = self.post(path, statement, witness).await?;
+        ensure!(status == 400, "{what}: expected 400, got {status}: {body}");
+        println!("ok: {what} -> 400");
         Ok(())
     }
 }
@@ -169,19 +167,11 @@ async fn main() -> Result<()> {
         &provider,
     );
     let indexer = Indexer::new(&env("INDEXER_URL")?)?;
-    let http = reqwest::Client::new();
     let a = Attester {
-        http: http.clone(),
-        url: env("ATTESTER_A")?,
+        http: reqwest::Client::new(),
+        url: env("ATTESTER_URL")?,
     };
-    let b = Attester {
-        http: http.clone(),
-        url: env("ATTESTER_B")?,
-    };
-    let c = Attester {
-        http,
-        url: env("ATTESTER_C")?,
-    };
+    let registry = v.registry().call().await?;
 
     // the attester's key
     let info = a.get().await?;
@@ -193,8 +183,17 @@ async fn main() -> Result<()> {
         false => "with an attestation document",
     };
     let attester: Address = serde_json::from_value(info["address"].clone())?;
-    let admin = IVerifierAdmin::new(verifier, &provider);
-    mined(admin.addAttester(attester).send().await?).await?;
+    // The fixture's registry takes a document nothing signed: its image's PCR0, then the key.
+    let mut document = [0u8; 48].to_vec();
+    document[..18].copy_from_slice(b"zerc20 dev enclave");
+    document.extend_from_slice(attester.as_slice());
+    let r = IRegistry::new(registry, &provider);
+    mined(
+        r.register(document.into(), Bytes::new(), Bytes::new())
+            .send()
+            .await?,
+    )
+    .await?;
     println!("ok: registered the attester {attester} ({kind})");
 
     // notes A..D owned by SK, made by two transacts that the fixture's own attester signs
@@ -217,8 +216,8 @@ async fn main() -> Result<()> {
             noteHash2: u256(hash(pair[1])),
             ..Default::default()
         };
-        let attestation =
-            serde_json::from_value(sign(&owner, verifier, chain, &s).map_err(anyhow::Error::msg)?)?;
+        let signature = owner.sign_hash_sync(&s.eip712_signing_hash(&domain(registry, chain)))?;
+        let attestation = Bytes::from(signature.as_bytes());
         mined(v.transact(request(0, &s, attestation)).send().await?).await?;
     }
 
@@ -258,21 +257,48 @@ async fn main() -> Result<()> {
         Fr::from(50),
     ))?;
 
-    // the ASP approves the deposit, and the true root is proved
+    // the ASP approves the deposit, and the true root is proved: the attester appends every commitment itself
     let mut approvals = vec![Fr::from(0); burn_index + 1];
     approvals[burn_index] = asp_leaf(Fr::from(burn_index as u64));
     let (asp_root, asp_path) = merkle_path(&approvals, burn_index);
     let asp_root = u256(asp_root);
     mined(v.publishAspRoot(asp_root).send().await?).await?;
     let root = u256(merkle_path(&leaves, 0).0);
+    let old = ledger.rootState().call().await?;
     let state = RootState {
         index: size,
         hashChain: ledger.hashChain().call().await?,
         root,
     };
+    let transition = RootTransition {
+        oldIndex: old.index,
+        oldHashChain: old.hashChain,
+        oldRoot: old.root,
+        newIndex: state.index,
+        newHashChain: state.hashChain,
+        newRoot: state.root,
+    };
+    // the tree is empty at index 0, where no frontier node is read
+    let witness = json!(RootWitness {
+        frontier: [U256::ZERO; TREE_HEIGHT],
+        commitments: fields.clone(),
+        proved: None,
+    });
+    let mut forged = RootTransition {
+        ..transition.clone()
+    };
+    forged.newRoot += n(1);
+    a.refuses(
+        "/root",
+        &forged,
+        witness.clone(),
+        "a root the commitments do not give",
+    )
+    .await?;
+    let attestation = a.attest("/root", &transition, witness).await?;
     mined(
         ledger
-            .proveRootTransition(state, NovaDeciderProof::default())
+            .proveRootTransition(state, NovaDeciderProof::default(), attestation)
             .send()
             .await?,
     )
@@ -338,56 +364,27 @@ async fn main() -> Result<()> {
     let mut w = w;
     w.signature0 = check::sign(keys.auth_secret, transact_message(&s1));
     w.signature1 = w.signature0;
-    let w1 = serde_json::to_vec(&w)?;
+    let w1 = a.sealed(&serde_json::to_vec(&w)?).await?;
     let mut tampered = s1.clone();
     tampered.noteHash1 += n(1);
-    let attestation = a.attest("/transact", &s1, &w1).await?;
-    a.expect(
+    let attestation = a.attest("/transact", &s1, w1.clone()).await?;
+    a.refuses(
         "/transact",
         &tampered,
-        &w1,
-        400,
+        w1.clone(),
         "a statement the witness does not prove",
     )
     .await?;
     let mut tampered = s1.clone();
-    tampered.commitmentRoot = empty_root;
-    a.expect(
-        "/transact",
-        &tampered,
-        &w1,
-        400,
-        "a root proved on chain but not derived by the indexer",
-    )
-    .await?;
-    let mut tampered = s1.clone();
     tampered.chainId += n(1);
-    a.expect("/transact", &tampered, &w1, 400, "another chain")
+    a.refuses("/transact", &tampered, w1, "another chain")
         .await?;
-    // B's Chainalysis is down: retry, then the Blocklist alone decides
-    b.expect(
-        "/transact",
-        &s1,
-        &w1,
-        503,
-        "the recipient while Chainalysis is down for less than FALLBACK_SECS",
-    )
-    .await?;
-    // C has found Chainalysis down since it started, so after this for longer than FALLBACK_SECS: its first screening
-    // of the recipient falls back
-    tokio::time::sleep(Duration::from_secs(
-        env("FALLBACK_SECS")?.parse::<u64>()? + 1,
-    ))
-    .await;
-    let from_c = c.attest("/transact", &s1, &w1).await?;
-    ensure!(from_c == attestation, "deterministic signatures differ");
-    println!("ok: with Chainalysis down for FALLBACK_SECS the Blocklist decides at once");
     mined(v.transact(request(size, &s1, attestation)).send().await?).await?;
     let got = token.balanceOf(recipient).call().await?;
     ensure!(got == n(25), "the recipient got {got}");
     println!("ok: transact with a withdrawal accepted on chain");
 
-    // T2: note B alone, a private transfer: nothing to screen, so B answers at once
+    // T2: note B alone, a private transfer
     (w.in0_is_burn, w.in1_is_dummy, w.entropy) = (n(0), n(1), n(99));
     (w.burn_salt, w.burn_transfer_from, w.burn_transfer_value) = (n(0), n(0), n(0));
     (w.in_note0_value, w.in_note0_salt) = (n(notes[1].0), n(notes[1].1));
@@ -401,7 +398,8 @@ async fn main() -> Result<()> {
     let s2 = transact_statement(&public(asp_root), &w).map_err(anyhow::Error::msg)?;
     w.signature0 = check::sign(keys.auth_secret, transact_message(&s2));
     w.signature1 = Signature::default();
-    let attestation = b.attest("/transact", &s2, &serde_json::to_vec(&w)?).await?;
+    let w2 = a.sealed(&serde_json::to_vec(&w)?).await?;
+    let attestation = a.attest("/transact", &s2, w2).await?;
     mined(v.transact(request(size, &s2, attestation)).send().await?).await?;
     println!("ok: private transfer accepted on chain");
 
@@ -435,7 +433,8 @@ async fn main() -> Result<()> {
     for input in &mut w.inputs {
         input.signature = signature;
     }
-    let attestation = a.attest("/merge", &s3, &serde_json::to_vec(&w)?).await?;
+    let w3 = a.sealed(&serde_json::to_vec(&w)?).await?;
+    let attestation = a.attest("/merge", &s3, w3).await?;
     let r = MergeRequest {
         rootIndex: size,
         tokenId: s3.tokenId,
@@ -450,6 +449,68 @@ async fn main() -> Result<()> {
     };
     mined(v.merge(r).send().await?).await?;
     println!("ok: merge accepted on chain");
+
+    // a second deposit to a burn address, exited without a proved root: the refund goes back to its sender
+    let (exit_salt, exit_burn) = (burn_salt + 1..)
+        .find_map(|s| Some((s, burn_address(cid, pk, Fr::from(s))?)))
+        .context("no burn salt")?;
+    let prev = ledger.hashChain().call().await?;
+    let exit_index = ledger.nextIndex().call().await?;
+    let exit_to = Address::from_word(B256::from(u256(exit_burn)));
+    mined(token.wrap(n(40), exit_to).value(n(40)).send().await?).await?;
+    mined(ledger.reserveHashChain().send().await?).await?;
+    let start = Instant::now();
+    while indexer.status().await?["commitments"].as_u64() != Some(exit_index + 1) {
+        ensure!(
+            start.elapsed() < WAIT,
+            "the indexer never reached the deposit to exit"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let deposit = indexer.commitments(0).await?.1[exit_index as usize];
+    let mut w = RageExitWitness {
+        auth_key,
+        nullifying_key: u256(keys.nullifying_key),
+        burn_salt: n(exit_salt),
+        signature: Signature::default(),
+    };
+    let asked = RageExit {
+        chainId: chain,
+        commitmentIndex: n(exit_index),
+        ..Default::default()
+    };
+    let s4 = rage_exit_statement(&asked, &w).map_err(anyhow::Error::msg)?;
+    ensure!(s4.burnAddress == u256(exit_burn), "another burn address");
+    let unsigned = a.sealed(&serde_json::to_vec(&w)?).await?;
+    a.refuses(
+        "/rage-exit",
+        &s4,
+        unsigned,
+        "an exit its owner did not sign",
+    )
+    .await?;
+    w.signature = check::sign(keys.auth_secret, rage_exit_message(&s4));
+    let w4 = a.sealed(&serde_json::to_vec(&w)?).await?;
+    let attestation = a.attest("/rage-exit", &s4, w4).await?;
+    let before = token.balanceOf(owner.address()).call().await?;
+    let exit = RageExitRequest {
+        checkpointIndex: exit_index + 1,
+        prevHashChain: prev,
+        commitments: vec![deposit],
+        nullifier: s4.nullifier,
+        proof: ExitProof::default(),
+        attestation,
+    };
+    mined(
+        IExit::new(verifier, &provider)
+            .rageExit(exit)
+            .send()
+            .await?,
+    )
+    .await?;
+    let refunded = token.balanceOf(owner.address()).call().await? - before;
+    ensure!(refunded == n(40), "the sender got {refunded} back");
+    println!("ok: rage exit accepted on chain");
     Ok(())
 }
 

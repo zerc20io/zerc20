@@ -5,13 +5,18 @@ import Zerc20.Safety
 
 An owner can always get its value out, under conditions stated where the exit runs:
 
-* a burn deposit not spent yet comes back through `rageExit`, which needs no ASP, attester, proved
-  root or indexer, only that the Verifier and the token are not paused and the sender not blocked;
+* a burn deposit not spent yet comes back through `rageExit`, which needs no ASP, proved root or
+  indexer, only an attester's answer, and that the Verifier and the token are not paused and the
+  sender not blocked;
 * a note comes out through a `transact` withdrawal, which also needs an accepted root that holds it,
-  an accepted ASP root, an attester's answer, a fresh dummy nullifier and room in the tree.
+  an accepted ASP root, a fresh dummy nullifier and room in the tree.
+
+An attester's answer is a hypothesis and not a trusted party's: anyone runs an enclave of an allowed
+image and registers its key (`AttesterRegistry.register`).
 
 What makes an exit possible stays so: no action of another party spends the owner's position
-(`no_theft`), and only admin steps withdraw a root, drop the ASP roots or stop the token.
+(`no_theft`), and only admin steps withdraw a root, drop the ASP roots, revoke an attester's image
+or stop the token.
 -/
 
 namespace Zerc20
@@ -57,20 +62,23 @@ section rage
 
 variable {R : Run h E A} {U : Owner}
 
-/-- The rage exit of the deposit at `j`: the segment from it to the live head, and the owner's key. -/
-def rageReq (h : Hashes) (E : Env) (U : Owner) (s : State) (j : ℕ) : Verifier.RageReq where
+/-- The rage exit of the deposit at `j`, attested by `att`: the segment from it to the live head,
+and the owner's key. -/
+def rageReq (h : Hashes) (E : Env) (U : Owner) (s : State) (j : ℕ) (att : Addr) :
+    Verifier.RageReq where
   checkpointIndex := s.ledger.leaves.length
   prev := chainOf h (s.ledger.leaves.take j)
   commits := (s.ledger.leaves.drop j).map Leaf.words
   nf := nullifier h E.chain j (U.nk h)
+  attester := att
 
 def rageWit (h : Hashes) (U : Owner) (salt : F) : RE.Wit := ⟨U.sk, U.akh h, salt⟩
 
 theorem r_le_uint256 : r < UINT256 := by unfold r UINT256; norm_num
 
 /-- **Rage exit.** The owner's unspent burn deposit at `j` comes back, as zERC20, to the account
-that paid it, while the Verifier and the token run, that account is not blocked, and the supply
-does not overflow. -/
+that paid it, given an attester's answer, a running Verifier and token, that account not blocked,
+and a supply that does not overflow. -/
 theorem rageExit_now {S : Set (List F)} {O : Set (F × F × F)} (hyp : RunHyp R S O) {i : ℕ}
     (hi : i ≤ R.n) {j t : ℕ} {a : Addr} {v : ℕ} {salt : F}
     (hdep : (R.s i).ledger.leaves[j]? = some (.transfer t a (U.burnAddr h E salt) v))
@@ -78,8 +86,11 @@ theorem rageExit_now {S : Set (List F)} {O : Set (F × F × F)} (hyp : RunHyp R 
     (hnf : nullifier h E.chain j (U.nk h) ∉ (R.s i).verifier.used)
     (hpaused : (R.s i).verifier.paused = false) (htp : (R.s i).verifier.tokenPaused t = false)
     (hblocked : (R.s i).notBlocked E a) {tk : TokenSt} (htk : (R.s i).tokens t = some tk)
-    (hsup : tk.supply + v < UINT256) :
-    ∃ s', exec h E A (.rageExit (rageReq h E U (R.s i) j) (rageWit h U salt)) (R.s i) = some s' ∧
+    (hsup : tk.supply + v < UINT256) {att : Addr}
+    (hatt : (R.s i).isAttester att ∧
+      A.rageExit att ⟨nullifier h E.chain j (U.nk h), E.chainId, j, U.burnAddr h E salt⟩) :
+    ∃ s', exec h E A (.rageExit (rageReq h E U (R.s i) j att) (rageWit h U salt)) (R.s i) =
+        some s' ∧
       ∃ tk', s'.tokens t = some tk' ∧ tk'.bal a = tk.bal a + v := by
   have hI := hyp.inv i hi
   set s := R.s i
@@ -91,16 +102,16 @@ theorem rageExit_now {S : Set (List F)} {O : Set (F × F × F)} (hyp : RunHyp R 
   obtain ⟨ht, ha0, hal, hb0, hbl, hv0, hvl⟩ := hvalid
   have hjT : j < 2 ^ DEPTH := lt_of_lt_of_le hjL hI.cap
   have hjr : j < r := hjT.trans (two_pow_le_r (by unfold DEPTH; norm_num))
-  have hcommits : (rageReq h E U s j).commits ≠ [] := by
+  have hcommits : (rageReq h E U s j att).commits ≠ [] := by
     simp [rageReq, List.drop_eq_nil_iff, hjL]
-  have hlen : (rageReq h E U s j).commits.length = s.ledger.leaves.length - j := by
+  have hlen : (rageReq h E U s j att).commits.length = s.ledger.leaves.length - j := by
     simp [rageReq]
-  have hidx : (rageReq h E U s j).index = j := by
+  have hidx : (rageReq h E U s j att).index = j := by
     simp only [Verifier.RageReq.index, hlen]; simp [rageReq]; omega
-  have hhead : (rageReq h E U s j).commits.headD [] = [field0 TRANSFER_TAG t, a,
+  have hhead : (rageReq h E U s j att).commits.headD [] = [field0 TRANSFER_TAG t, a,
       U.burnAddr h E salt, v] := by
     simp [rageReq, List.headD_eq_head?_getD, List.head?_drop, hdep, Leaf.words]
-  have hfold : (rageReq h E U s j).commits.foldl h.hc (rageReq h E U s j).prev =
+  have hfold : (rageReq h E U s j att).commits.foldl h.hc (rageReq h E U s j att).prev =
       s.ledger.head := by
     have hsplit : chainOf h s.ledger.leaves = ((s.ledger.leaves.drop j).map Leaf.words).foldl h.hc
         (chainOf h (s.ledger.leaves.take j)) := by
@@ -108,8 +119,8 @@ theorem rageExit_now {S : Set (List F)} {O : Set (F × F × F)} (hyp : RunHyp R 
       rw [chainOf_eq_foldl, chainOf_eq_foldl, List.map_append, List.foldl_append]
     simp only [rageReq]
     rw [hI.head, hsplit]
-  have hspec : RE.Spec h ⟨(rageReq h E U s j).nf, E.chainId, (rageReq h E U s j).index,
-      (rageReq h E U s j).commits.headD [] |>.getD 2 0⟩ (rageWit h U salt) := by
+  have hspec : RE.Spec h ⟨(rageReq h E U s j att).nf, E.chainId, (rageReq h E U s j att).index,
+      (rageReq h E U s j att).commits.headD [] |>.getD 2 0⟩ (rageWit h U salt) := by
     rw [hidx, hhead]
     refine ⟨?_, ?_, ?_, ?_, ?_⟩
     · rw [val_cast (E.chainId_lt.trans (two_pow_le_r (by norm_num)))]; exact E.chainId_lt
@@ -118,7 +129,7 @@ theorem rageExit_now {S : Set (List F)} {O : Set (F × F × F)} (hyp : RunHyp R 
     · rfl
     · rfl
   -- Every step of `rageExit` succeeds.
-  have hwf : ∀ c ∈ (rageReq h E U s j).commits, c.length = 4 ∧ ∀ x ∈ c, x < UINT256 := by
+  have hwf : ∀ c ∈ (rageReq h E U s j att).commits, c.length = 4 ∧ ∀ x ∈ c, x < UINT256 := by
     intro c hc
     simp only [rageReq, List.mem_map] at hc
     obtain ⟨l, hl, rfl⟩ := hc
@@ -147,23 +158,23 @@ theorem rageExit_now {S : Set (List F)} {O : Set (F × F × F)} (hyp : RunHyp R 
     decode_field0 TRANSFER_TAG_lt ht
   have htokn : s.tokens t ≠ none := by simp [htk]
   have hstop : ¬ s.stopped t := by simp [State.stopped, hpaused, htp]
-  have hpay := payOut_mint_ok (h := h) (s := s.spendAll [(rageReq h E U s j).nf]) htk ha0 hal hv0
+  have hpay := payOut_mint_ok (h := h) (s := s.spendAll [(rageReq h E U s j att).nf]) htk ha0 hal hv0
     (by simpa [State.stopped, State.spendAll] using hstop) hvl
     (by simpa [State.notBlocked, State.spendAll] using hblocked) hsup
-  refine ⟨Verifier.recordSpent [(rageReq h E U s j).index]
-      ((s.spendAll [(rageReq h E U s j).nf]).setToken t (tk.move 0 a v)), ?_, tk.move 0 a v,
+  refine ⟨Verifier.recordSpent [(rageReq h E U s j att).index]
+      ((s.spendAll [(rageReq h E U s j att).nf]).setToken t (tk.move 0 a v)), ?_, tk.move 0 a v,
     by simp [Verifier.recordSpent, State.setToken, State.spendAll],
     by simp [TokenSt.move, ha0]⟩
   simp only [exec, Verifier.rageExit, bind, Option.bind_eq_some_iff, guard_eq_some_unit,
     exists_const, Option.pure_def, Option.some.injEq, verifySegment_eq]
   refine ⟨⟨hpaused, hwf⟩, _, ⟨hcommits, by rw [hlen]; simp [rageReq],
     by rw [hashChainAt_eq]; exact ⟨le_rfl, by
-      rw [if_pos (show (rageReq h E U s j).checkpointIndex = s.ledger.leaves.length from rfl)]
+      rw [if_pos (show (rageReq h E U s j att).checkpointIndex = s.ledger.leaves.length from rfl)]
       exact hfold⟩, rfl⟩, ?_⟩
-  rw [show (rageReq h E U s j).checkpointIndex - (rageReq h E U s j).commits.length =
-    (rageReq h E U s j).index from rfl, hhead]
+  rw [show (rageReq h E U s j att).checkpointIndex - (rageReq h E U s j att).commits.length =
+    (rageReq h E U s j att).index from rfl, hhead]
   simp only [List.getD_cons_zero, List.getD_cons_succ, hdec]
-  refine ⟨⟨trivial, ⟨ht, htokn, htp⟩, (address_lt _).trans address_lt_r,
+  refine ⟨⟨trivial, ⟨ht, htokn, htp⟩, (address_lt _).trans address_lt_r, by rwa [hidx],
       by rw [hhead] at hspec; simpa using hspec⟩,
     _, spend_ok (List.nodup_singleton _) (by simpa [rageReq] using hnf), _, ?_, rfl⟩
   rw [Nat.mod_eq_of_lt hal]
@@ -248,10 +259,14 @@ theorem exec_fees {s s' : State} {a : Action} (hok : FeesOK s) (hs : exec h E A 
     simp only [exec, CommitmentLedger.checkpointBefore, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
     obtain ⟨-, -, -, rfl⟩ := hs; exact hok
-  | proveRoot new ws =>
+  | proveRoot new att ws =>
     simp only [exec, CommitmentLedger.proveRootTransition, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
-    obtain ⟨-, -, -, -, -, -, -, rfl⟩ := hs; exact hok
+    obtain ⟨-, -, -, -, -, -, -, -, rfl⟩ := hs; exact hok
+  | register a image =>
+    simp only [exec, AttesterRegistry.register, bind, Option.bind_eq_some_iff, guard_eq_some_unit,
+      exists_const, Option.pure_def, Option.some.injEq] at hs
+    obtain ⟨-, rfl⟩ := hs; exact hok
   | publishAspRoot c a =>
     simp only [exec, Verifier.publishAspRoot, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
@@ -416,7 +431,7 @@ theorem withdraw_now {S : Set (List F)} {O : Set (F × F × F)} (hyp : RunHyp R 
     {rc : Addr} (hrc0 : rc ≠ 0) (hrcl : rc < ADDRESS_BOUND) (hblocked : (R.s i).notBlocked E rc)
     {tk : TokenSt} (htk : (R.s i).tokens t = some tk) (hsup : tk.supply + o.value.val < UINT256)
     (salt1 salt2 : F) {att : Addr}
-    (hatt : att ∈ (R.s i).verifier.attesters ∧
+    (hatt : (R.s i).isAttester att ∧
       A.transact att (withdrawPub h E U t j o ρ asp e rc salt1 salt2)) :
     ∃ s', exec h E A (.transact ⟨ri, withdrawPub h E U t j o ρ asp e rc salt1 salt2, att⟩
         (withdrawWit h U j o (siblings h (hashes h ((R.s i).ledger.leaves.take ri)) j) e salt1 salt2))
@@ -520,7 +535,7 @@ structure NonAdminStep (s s' : State) (nfs : List F) : Prop where
   paused : s'.verifier.paused = s.verifier.paused
   tokenPaused : s'.verifier.tokenPaused = s.verifier.tokenPaused
   blocked : s'.blocked = s.blocked
-  attesters : s'.verifier.attesters = s.verifier.attesters
+  attesters : ∀ a, s.isAttester a → s'.isAttester a
   tokens : ∀ t, s.tokens t ≠ none → s'.tokens t ≠ none
 
 theorem NonAdminStep.trans {s1 s2 s3 : State} {n1 n2 : List F} (h12 : NonAdminStep s1 s2 n1)
@@ -535,19 +550,19 @@ theorem NonAdminStep.trans {s1 s2 s3 : State} {n1 n2 : List F} (h12 : NonAdminSt
   paused := h23.paused.trans h12.paused
   tokenPaused := h23.tokenPaused.trans h12.tokenPaused
   blocked := h23.blocked.trans h12.blocked
-  attesters := h23.attesters.trans h12.attesters
+  attesters a ha := h23.attesters a (h12.attesters a ha)
   tokens t ht := h23.tokens t (h12.tokens t ht)
 
-/-- A step that keeps the ledger, the ghost's openings, the blocklist and the Verifier but its fee
-debts and spent nullifiers. -/
+/-- A step that keeps the ledger, the ghost's openings, the registry, the blocklist and the Verifier
+but its fee debts and spent nullifiers. -/
 theorem NonAdminStep.of_frame {s s' : State} {nfs : List F} (hl : s'.ledger = s.ledger)
     (hn : s'.ghost.notes = s.ghost.notes) (hv : s'.verifier.noAccrued =
       ({ s.verifier with used := s.verifier.used ∪ {nf | nf ∈ nfs} } : VerifierSt).noAccrued)
-    (hb : s'.blocked = s.blocked) (ht : ∀ t, s.tokens t ≠ none → s'.tokens t ≠ none) :
-    NonAdminStep s s' nfs := by
+    (hr : s'.registry = s.registry) (hb : s'.blocked = s.blocked)
+    (ht : ∀ t, s.tokens t ≠ none → s'.tokens t ≠ none) : NonAdminStep s s' nfs := by
   have f := fun {α : Type} (g : VerifierSt → α) => (congrArg g hv : _)
   refine ⟨by rw [hl], fun j _ => by rw [hn], ?_, by rw [hl], fun i ρ _ hp => ?_, fun a ha => ?_,
-    ?_, ?_, hb, ?_, ht⟩
+    ?_, ?_, hb, fun a ha => by unfold State.isAttester at *; rwa [hr], ht⟩
   · have := f VerifierSt.used; exact this
   · unfold State.provedRoots State.inEra at *; rw [hl]; exact hp
   · unfold State.aspAccepted at *
@@ -556,20 +571,20 @@ theorem NonAdminStep.of_frame {s s' : State} {nfs : List F} (hl : s'.ledger = s.
     rw [h1, h2]; exact ha
   · have := f VerifierSt.paused; exact this
   · have := f VerifierSt.tokenPaused; exact this
-  · have := f VerifierSt.attesters; exact this
 
-/-- A step that keeps the proved roots' bookkeeping, the blocklist and the Verifier but its fee
-debts and spent nullifiers, and only appends leaves and opens new positions. -/
+/-- A step that keeps the proved roots' bookkeeping, the registry, the blocklist and the Verifier
+but its fee debts and spent nullifiers, and only appends leaves and opens new positions. -/
 theorem NonAdminStep.mk' {s s' : State} {nfs : List F} (hl : s.ledger.leaves <+: s'.ledger.leaves)
     (hn : ∀ j < s.ledger.leaves.length, s'.ghost.notes j = s.ghost.notes j)
     (hp : s'.ledger.provedIn = s.ledger.provedIn) (hbd : s'.ledger.bound = s.ledger.bound)
     (he : s'.ledger.era = s.ledger.era) (hee : s'.ledger.eraEnd = s.ledger.eraEnd)
     (hv : s'.verifier.noAccrued =
       ({ s.verifier with used := s.verifier.used ∪ {nf | nf ∈ nfs} } : VerifierSt).noAccrued)
-    (hb : s'.blocked = s.blocked) (ht : ∀ t, s.tokens t ≠ none → s'.tokens t ≠ none) :
-    NonAdminStep s s' nfs := by
+    (hr : s'.registry = s.registry) (hb : s'.blocked = s.blocked)
+    (ht : ∀ t, s.tokens t ≠ none → s'.tokens t ≠ none) : NonAdminStep s s' nfs := by
   have f := fun {α : Type} (g : VerifierSt → α) => (congrArg g hv : _)
-  refine ⟨hl, hn, ?_, he, fun i ρ _ hpr => ?_, fun a ha => ?_, ?_, ?_, hb, ?_, ht⟩
+  refine ⟨hl, hn, ?_, he, fun i ρ _ hpr => ?_, fun a ha => ?_, ?_, ?_, hb,
+    fun a ha => by unfold State.isAttester at *; rwa [hr], ht⟩
   · have := f VerifierSt.used; exact this
   · unfold State.provedRoots State.inEra at *; rw [hp, hbd, he, hee]; exact hpr
   · unfold State.aspAccepted at *
@@ -578,20 +593,23 @@ theorem NonAdminStep.mk' {s s' : State} {nfs : List F} (hl : s.ledger.leaves <+:
     rw [h1, h2]; exact ha
   · have := f VerifierSt.paused; exact this
   · have := f VerifierSt.tokenPaused; exact this
-  · have := f VerifierSt.attesters; exact this
 
 theorem NonAdminStep.ofFrame {s s' : State} (f : Frame s s')
     (ht : ∀ t, s.tokens t ≠ none → s'.tokens t ≠ none) : NonAdminStep s s' [] :=
   NonAdminStep.mk' (by rw [f.ledger]) (fun _ _ => by rw [f.ghost]) (by rw [f.ledger])
     (by rw [f.ledger]) (by rw [f.ledger]) (by rw [f.ledger]) (by rw [f.verifier]; simp [VerifierSt.noAccrued])
-    f.blocked ht
+    f.registry f.blocked ht
 
 theorem NonAdminStep.update {s s' : State} {t : ℕ} {a b : Addr} {v : ℕ}
     (hs : ZERC20.update h E t a b v s = some s') : NonAdminStep s s' [] := by
   obtain ⟨tk, htk, -, -, -, -, hT, hG, hV, hB, -, hpr, -, hbd, he, hee, hL, -⟩ := update_post hs
   refine NonAdminStep.mk' (by rw [hL]; exact List.prefix_append _ _) (fun _ _ => by rw [hG]) hpr hbd
-    he hee (by rw [hV]; simp [VerifierSt.noAccrued]) hB (fun t' ht' => ?_)
-  rw [hT, Function.update_apply]; split_ifs <;> simp_all
+    he hee (by rw [hV]; simp [VerifierSt.noAccrued]) ?_ hB (fun t' ht' => ?_)
+  · obtain ⟨tk', -, -, -, -, -, -, -, -, hs'⟩ := update_eq.mp hs
+    split_ifs at hs'
+    · rw [hs']; rfl
+    · rw [hs'.2]; rfl
+  · rw [hT, Function.update_apply]; split_ifs <;> simp_all
 
 theorem exec_nonAdmin {s s' : State} {a : Action} (hs : exec h E A a s = some s')
     (ha : ∀ op, a ≠ .admin op) : NonAdminStep s s' a.nullifiers := by
@@ -599,15 +617,15 @@ theorem exec_nonAdmin {s s' : State} {a : Action} (hs : exec h E A a s = some s'
   | transact req w =>
     obtain ⟨hok, -, s4, hp, rfl⟩ := transact_spec hs
     have hf := hp.1
-    refine NonAdminStep.mk' ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    refine NonAdminStep.mk' ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
     · simp only [Verifier.recordSpent, Verifier.recordNote, hf.ledger]
       simp [State.append, State.spendAll]
     · intro j hj
       simp only [Verifier.recordSpent, Verifier.recordNote, Function.update_apply, hf.ghost]
       rw [if_neg (by omega), if_neg (by omega)]; simp [State.append, State.spendAll]
     all_goals first
-      | (simp [Verifier.recordSpent, Verifier.recordNote, hf.ledger, State.append, State.spendAll];
-         done)
+      | (simp [Verifier.recordSpent, Verifier.recordNote, hf.ledger, hf.registry, State.append,
+           State.spendAll]; done)
       | skip
     · simp only [Verifier.recordSpent, Verifier.recordNote, hf.verifier]
       simp [VerifierSt.noAccrued, State.append, State.spendAll, Action.nullifiers]
@@ -619,15 +637,15 @@ theorem exec_nonAdmin {s s' : State} {a : Action} (hs : exec h E A a s = some s'
   | merge req ws =>
     obtain ⟨hok, -, -, s3, hp, rfl⟩ := merge_spec hs
     have hf := hp.1
-    refine NonAdminStep.mk' ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    refine NonAdminStep.mk' ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
     · simp only [Verifier.recordSpent, Verifier.recordNote, hf.ledger]
       simp [State.append, State.spendAll]
     · intro j hj
       simp only [Verifier.recordSpent, Verifier.recordNote, Function.update_apply, hf.ghost]
       rw [if_neg (by omega)]; simp [State.append, State.spendAll]
     all_goals first
-      | (simp [Verifier.recordSpent, Verifier.recordNote, hf.ledger, State.append, State.spendAll];
-         done)
+      | (simp [Verifier.recordSpent, Verifier.recordNote, hf.ledger, hf.registry, State.append,
+           State.spendAll]; done)
       | skip
     · simp only [Verifier.recordSpent, Verifier.recordNote, hf.verifier]
       simp [VerifierSt.noAccrued, State.append, State.spendAll, Action.nullifiers]
@@ -640,9 +658,9 @@ theorem exec_nonAdmin {s s' : State} {a : Action} (hs : exec h E A a s = some s'
     obtain ⟨-, -, -, -, -, -, -, -, -, -, s2, h2, rfl⟩ := rageExit_spec hs
     have hp := payOut_paid h2
     have hf := hp.1
-    refine NonAdminStep.mk' ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    refine NonAdminStep.mk' ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
     all_goals first
-      | (simp [Verifier.recordSpent, hf.ledger, State.spendAll]; done)
+      | (simp [Verifier.recordSpent, hf.ledger, hf.registry, State.spendAll]; done)
       | skip
     · intro j hj; simp [Verifier.recordSpent, hf.ghost, State.spendAll]
     · simp only [Verifier.recordSpent, hf.verifier]
@@ -656,7 +674,7 @@ theorem exec_nonAdmin {s s' : State} {a : Action} (hs : exec h E A a s = some s'
     obtain ⟨-, tk, htk, s1, h1, h2⟩ := hs
     have n0 : NonAdminStep s (s.setToken t { tk with underlying := tk.underlying + v }) [] :=
       NonAdminStep.mk' (by simp [State.setToken]) (fun _ _ => rfl) rfl rfl rfl rfl
-        (by simp [State.setToken, VerifierSt.noAccrued]) rfl
+        (by simp [State.setToken, VerifierSt.noAccrued]) rfl rfl
         (fun t' _ => by simp [State.setToken, Function.update_apply]; split_ifs <;> simp_all)
     have n1 := n0.trans (NonAdminStep.update h1)
     split_ifs at h2
@@ -678,31 +696,31 @@ theorem exec_nonAdmin {s s' : State} {a : Action} (hs : exec h E A a s = some s'
       Option.some.injEq] at hs
     obtain ⟨tk, htk, rfl⟩ := hs
     exact NonAdminStep.mk' (by simp [State.setToken]) (fun _ _ => rfl) rfl rfl rfl rfl
-      (by simp [State.setToken, VerifierSt.noAccrued, Action.nullifiers]) rfl
+      (by simp [State.setToken, VerifierSt.noAccrued, Action.nullifiers]) rfl rfl
       (fun t' _ => by simp [State.setToken, Function.update_apply]; split_ifs <;> simp_all)
   | reserveHashChain =>
     simp only [exec, CommitmentLedger.reserveHashChain] at hs
     split_ifs at hs
     · cases hs
       exact NonAdminStep.mk' (List.prefix_refl _) (fun _ _ => rfl) rfl rfl rfl rfl
-        (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl (fun _ h => h)
+        (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl rfl (fun _ h => h)
     · simp only [bind, Option.bind_eq_some_iff, guard_eq_some_unit, exists_const,
         Option.pure_def, Option.some.injEq] at hs
       obtain ⟨-, rfl⟩ := hs
       exact NonAdminStep.mk' (List.prefix_refl _) (fun _ _ => rfl) rfl rfl rfl rfl
-        (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl (fun _ h => h)
+        (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl rfl (fun _ h => h)
   | checkpointBefore e p cs =>
     simp only [exec, CommitmentLedger.checkpointBefore, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
     obtain ⟨-, -, -, rfl⟩ := hs
     exact NonAdminStep.mk' (List.prefix_refl _) (fun _ _ => rfl) rfl rfl rfl rfl
-      (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl (fun _ h => h)
-  | proveRoot new ws =>
+      (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl rfl (fun _ h => h)
+  | proveRoot new att ws =>
     simp only [exec, CommitmentLedger.proveRootTransition, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
-    obtain ⟨-, -, -, -, -, -, -, rfl⟩ := hs
+    obtain ⟨-, -, -, -, -, -, -, -, rfl⟩ := hs
     refine ⟨List.prefix_refl _, fun _ _ => rfl, by simp [Action.nullifiers], rfl,
-      fun i ρ he hp => ?_, fun _ h => h, rfl, rfl, rfl, rfl, fun _ h => h⟩
+      fun i ρ he hp => ?_, fun _ h => h, rfl, rfl, rfl, fun _ h => h, fun _ h => h⟩
     unfold State.provedRoots State.inEra at *
     simp only
     split_ifs with hiρ
@@ -713,7 +731,7 @@ theorem exec_nonAdmin {s s' : State} {a : Action} (hs : exec h E A a s = some s'
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
     obtain ⟨-, -, rfl⟩ := hs
     refine ⟨List.prefix_refl _, fun _ _ => rfl, by simp [Action.nullifiers], rfl,
-      fun _ _ _ h => h, fun a' ha => ?_, rfl, rfl, rfl, rfl, fun _ h => h⟩
+      fun _ _ _ h => h, fun a' ha => ?_, rfl, rfl, rfl, fun _ h => h, fun _ h => h⟩
     unfold State.aspAccepted at *
     simp only [Function.update_apply]
     split_ifs <;> simp_all
@@ -722,20 +740,32 @@ theorem exec_nonAdmin {s s' : State} {a : Action} (hs : exec h E A a s = some s'
     · simp only [exec, Verifier.claimFees, hv, if_true, Option.some.injEq] at hs
       subst hs
       exact NonAdminStep.mk' (List.prefix_refl _) (fun _ _ => rfl) rfl rfl rfl rfl
-        (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl (fun _ h => h)
+        (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl rfl (fun _ h => h)
     · simp only [exec, Verifier.claimFees, hv, if_false, ZERC20.transfer, bind,
         Option.bind_eq_some_iff, guard_eq_some_unit, exists_const] at hs
       have n0 : NonAdminStep s { s with verifier := { s.verifier with
           accrued := Function.update s.verifier.accrued t
             (Function.update (s.verifier.accrued t) rc 0) } } [] :=
         NonAdminStep.mk' (List.prefix_refl _) (fun _ _ => rfl) rfl rfl rfl rfl
-          (by simp [VerifierSt.noAccrued]) rfl (fun _ h => h)
+          (by simp [VerifierSt.noAccrued]) rfl rfl (fun _ h => h)
       simpa [Action.nullifiers] using n0.trans (NonAdminStep.update hs.2)
+  | register a image =>
+    simp only [exec, AttesterRegistry.register, bind, Option.bind_eq_some_iff, guard_eq_some_unit,
+      exists_const, Option.pure_def, Option.some.injEq] at hs
+    obtain ⟨himage, rfl⟩ := hs
+    refine ⟨List.prefix_refl _, fun _ _ => rfl, by simp [Action.nullifiers], rfl,
+      fun _ _ _ h => h, fun _ h => h, rfl, rfl, rfl, fun a' ha' => ?_, fun _ h => h⟩
+    -- The key registered is an attester from here on, and every other key keeps its image.
+    unfold State.isAttester at *
+    simp only [Function.update_apply]
+    split_ifs
+    · exact himage
+    · exact ha'
   | sign m =>
     simp only [exec, Option.some.injEq] at hs
     subst hs
     exact NonAdminStep.mk' (List.prefix_refl _) (fun _ _ => rfl) rfl rfl rfl rfl
-      (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl (fun _ h => h)
+      (by simp [VerifierSt.noAccrued, Action.nullifiers]) rfl rfl (fun _ h => h)
   | admin op => exact absurd rfl (ha op)
 
 end stays

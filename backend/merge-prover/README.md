@@ -108,4 +108,4 @@ network's.
 
 3. **Check:** `/enclave`'s document verifies, and one testnet merge goes through.
 
-There is no KMS key: the enclave holds no secret that must outlive it.
+Nothing is stored for the enclave: it holds no secret that must outlive it.

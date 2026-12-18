@@ -25,13 +25,15 @@ trusted for them: proving the circuits sound makes it insurance rather than an a
 
 | Theorem                                    | Meaning                                                                                                                                                                                                                                 |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rageExit_now`                             | An unspent burn deposit comes back to the account that paid it, as zERC20. It needs only a running Verifier and token, an unblocked sender, and a supply that does not overflow: no ASP, attester, proved root or indexer.              |
+| `rageExit_now`                             | An unspent burn deposit comes back to the account that paid it, as zERC20. It needs an attester's answer, a running Verifier and token, an unblocked sender, and a supply that does not overflow: no ASP, proved root or indexer.       |
 | `withdraw_now`                             | A note comes out to any unblocked account, less a fee of at most 3%. It needs an accepted root that holds the note, an accepted ASP root, an attester's answer, a fresh dummy nullifier, and room in the tree for the two change notes. |
-| `exec_nonAdmin`, `OwnerHyp.nullifier_kept` | No step but an admin's, or the owner's own spend, closes an exit. Any other step keeps the leaves, the openings, the proved roots, the accepted ASP roots and the stop flags, and spends none of the owner's nullifiers.                |
+| `exec_nonAdmin`, `OwnerHyp.nullifier_kept` | No step but an admin's, or the owner's own spend, closes an exit. Any other step keeps the leaves, the openings, the proved roots, the accepted ASP roots, the attesters and the stop flags, and spends none of the owner's nullifiers. |
 | `Run.feesOK`                               | No fee schedule ever charges more than 3%.                                                                                                                                                                                              |
 
-A note has no exit without an attester, and the tree can be filled by anyone's transfers. Both stay hypotheses, stated
-at the state where the exit runs.
+Neither exit runs without an attester's answer, and a note's also needs room in a tree that anyone's transfers can
+fill. Both stay hypotheses, stated at the state where the exit runs. The answer is a hypothesis and not a trusted
+party's: anyone can run an enclave of an allowed image and register its key, and only an admin step, revoking the
+image, takes an attester away.
 
 **The deployed circuits** (`Zerc20/Main.lean`, `Zerc20/Nova.lean`):
 
@@ -68,9 +70,12 @@ Every assumption is an explicit hypothesis of the theorems that use it.
     hypotheses, again about the values of one run: the decider's SNARK extracts a valid witness from the accepted call,
     every fold rewinds to accepting witnesses that break no binding, and the state hash meets no collision. sonobe
     also proves that an honest run meets them, so they are not vacuous.
-- **Admin.** The model covers pausing, the blocklist, fees, attesters, the ASP publisher, guardians and emergencies,
-  `recover`, and token creation. It leaves out upgrades and verifier swaps: the theorems are about this implementation
-  and these verifiers.
+- **Attesters.** What an attester signs is arbitrary for safety, and a hypothesis of each exit. The model lets any key
+  register for an allowed image, without the attestation document the contract checks: that only gives the adversary
+  more attesters.
+- **Admin.** The model covers pausing, the blocklist, fees, the attesters' images, the ASP publisher, guardians and
+  emergencies, `recover`, and token creation. It leaves out upgrades and verifier swaps: the theorems are about this
+  implementation and these verifiers.
 
 ## What is trusted
 

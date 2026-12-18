@@ -1,16 +1,20 @@
-//! Proves root transitions on the ledger, and puts it in an emergency once the indexer finds a forged root. With
-//! GUARD_ONLY=1 it only does the latter: a second guardian, on an indexer of its own.
-use alloy::primitives::{Address, U256};
+//! Proves root transitions on the ledger, each with an attester's signature beside its proof, and puts the ledger in
+//! an emergency once the indexer finds a forged root. With GUARD_ONLY=1 it only does the latter: a second guardian, on
+//! an indexer of its own.
+use alloy::primitives::{Address, Bytes, U256};
 use alloy::providers::DynProvider;
 use alloy::sol_types::SolValue;
+use alloy::transports::http::reqwest;
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{Instrument, error, info, warn};
+use zerc20_attester_proto::RootTransition;
+use zerc20_attester_proto::check::{Proved, RootWitness};
 use zerc20_common::contracts::{ILedger, NovaDeciderProof};
 use zerc20_common::fields::{fr, leaf, next_hash_chain, u256};
 use zerc20_common::{Chain, Indexer, Sender, each_chain};
@@ -20,9 +24,11 @@ use zerc20_zkp::evm::root_proof_calldata;
 use zerc20_zkp::ivc::{DeciderProverKey, DeciderVerifierKey, NovaDecider, fold};
 use zerc20_zkp::root::{self, RootCircuit, RootStep};
 use zerc20_zkp::sonobe_ivc::IVCProofCompressor;
-use zerc20_zkp::tree::{CHUNK, CHUNK_BITS, PAGE_BITS, frontier};
+use zerc20_zkp::tree::{CHUNK, CHUNK_BITS, IncrementalTree, PAGE_BITS, frontier};
 
 const POLL: Duration = Duration::from_secs(5);
+/// How long an attester may take to append a round's commitments itself.
+const ATTEST: Duration = Duration::from_secs(120);
 
 struct App {
     sender: Sender,
@@ -31,6 +37,12 @@ struct App {
     ledger: Address,
     /// This chain's. Everything it serves is checked against the ledger before proving.
     indexer: Indexer,
+    /// This chain's attester, any one whose enclave the registry holds; `None` when only guarding.
+    attester: Option<String>,
+    /// The most commitments one request to the attester holds: an attester takes a request of a bounded size and
+    /// time, and this stays well inside both.
+    attest_commitments: usize,
+    http: reqwest::Client,
     /// `None` with DEV_SKIP_PROOF=1: roots go to the ledger without a proof. Every chain's, locked while proving.
     ///
     /// ponytail: one key in memory, so chains prove one at a time. Once a round of every chain no longer fits in
@@ -75,7 +87,11 @@ async fn main() -> Result<()> {
     each_chain(move |c| run(c, keys.clone())).await
 }
 
-async fn app(c: &Chain, keys: Option<Arc<Mutex<Keys>>>) -> Result<Arc<App>> {
+async fn app(
+    c: &Chain,
+    attester: Option<String>,
+    keys: Option<Arc<Mutex<Keys>>>,
+) -> Result<Arc<App>> {
     let sender = Sender::new(&c.env("RPC_URL")?, &c.env("PRIVATE_KEY")?)?;
     let provider = sender.provider().clone();
     let ledger = c.contract(&provider, "LEDGER").await?;
@@ -84,6 +100,9 @@ async fn app(c: &Chain, keys: Option<Arc<Mutex<Keys>>>) -> Result<Arc<App>> {
         provider,
         ledger,
         indexer: Indexer::new(&c.env("INDEXER_URL")?)?,
+        attester,
+        attest_commitments: c.env_u64("ATTEST_COMMITMENTS", 1 << 14) as usize,
+        http: reqwest::Client::builder().timeout(ATTEST).build()?,
         keys,
     }))
 }
@@ -98,13 +117,14 @@ async fn guarding(app: &App) -> ! {
 }
 
 async fn guard_only(c: Chain) -> Result<()> {
-    let app = app(&c, None).await?;
+    let app = app(&c, None, None).await?;
     info!("guarding from {}", app.sender.address());
     guarding(&app).await
 }
 
 async fn run(c: Chain, keys: Option<Arc<Mutex<Keys>>>) -> Result<()> {
-    let app = app(&c, keys).await?;
+    let attester = c.env("ATTESTER_URL")?.trim_end_matches('/').to_string();
+    let app = app(&c, Some(attester), keys).await?;
     info!("proving from {}", app.sender.address());
     // apart from the rounds, which spend minutes proving (and wait for other chains' proofs)
     tokio::spawn({
@@ -217,6 +237,37 @@ async fn round(app: &App) -> Result<()> {
         u256(tree.root)
     );
 
+    // The state the steps reach, appended here as the attester does it, and its signature before the proof: an
+    // attester that refuses, or is down, then costs no proving. It is asked in parts, each resting on its signature
+    // for the move up to the part before: however long the ledger went unproved, no request outgrows what an
+    // attester takes.
+    let mut ahead = IncrementalTree::from_frontier(n, tree.frontier().1);
+    let mut state = old.clone();
+    let mut proved = None;
+    for part in new.chunks(app.attest_commitments.max(1)) {
+        let frontier = ahead.frontier().1.map(u256);
+        for f in part {
+            ahead.append(leaf(f));
+        }
+        state = ILedger::RootState {
+            index: state.index + part.len() as u64,
+            hashChain: part.iter().fold(state.hashChain, next_hash_chain),
+            root: u256(ahead.root),
+        };
+        let witness = RootWitness {
+            frontier,
+            commitments: part.to_vec(),
+            proved,
+        };
+        proved = Some(Proved {
+            index: state.index,
+            hash_chain: state.hashChain,
+            root: state.root,
+            attestation: attest(app, &old, &state, witness).await?,
+        });
+    }
+    let attestation = proved.context("no commitment to prove")?.attestation;
+
     let z0 = [U256::from(old.index), old.hashChain, old.root].map(fr);
     let steps = new.iter().enumerate().map(|(i, f)| {
         if i % 1000 == 0 {
@@ -227,14 +278,16 @@ async fn round(app: &App) -> Result<()> {
             siblings: tree.append(leaf(f)),
         }
     });
-    let (zi, proof) = match &app.keys {
-        Some(keys) => tokio::task::block_in_place(|| prove(&keys.lock(), z0, steps))?,
-        None => {
-            // the state the steps reach, as the circuit would fold it: the tree after the appends
-            steps.for_each(drop);
-            let zi = [fr(U256::from(end)), fr(checkpoint), tree.root];
-            (zi, NovaDeciderProof::default())
+    let proof = match &app.keys {
+        Some(keys) => {
+            let (zi, proof) = tokio::task::block_in_place(|| prove(&keys.lock(), z0, steps))?;
+            ensure!(
+                zi.map(u256) == [U256::from(state.index), state.hashChain, state.root],
+                "the proof reaches another state than the one appended here"
+            );
+            proof
         }
+        None => NovaDeciderProof::default(),
     };
 
     // anyone may prove, and a proof from a state that moved on reverts
@@ -242,15 +295,10 @@ async fn round(app: &App) -> Result<()> {
         warn!("dropping the proof up to {end}: the root moved on while proving");
         return Ok(());
     }
-    let state = ILedger::RootState {
-        index: u64::try_from(u256(zi[0]))?,
-        hashChain: u256(zi[1]),
-        root: u256(zi[2]),
-    };
     let receipt = app
         .sender
         .send(
-            l.proveRootTransition(state.clone(), proof)
+            l.proveRootTransition(state.clone(), proof, attestation)
                 .into_transaction_request(),
         )
         .await?;
@@ -259,6 +307,44 @@ async fn round(app: &App) -> Result<()> {
         state.root, receipt.transaction_hash
     );
     Ok(())
+}
+
+/// The attester's signature on the move from `old` to `new`, which its enclave gives once it has appended the
+/// witness's commitments itself to the tree of the witness's frontier.
+async fn attest(
+    app: &App,
+    old: &ILedger::RootState,
+    new: &ILedger::RootState,
+    witness: RootWitness,
+) -> Result<Bytes> {
+    let url = app.attester.as_deref().context("no attester")?;
+    let body = json!({
+        "statement": RootTransition {
+            oldIndex: old.index,
+            oldHashChain: old.hashChain,
+            oldRoot: old.root,
+            newIndex: new.index,
+            newHashChain: new.hashChain,
+            newRoot: new.root,
+        },
+        "witness": witness,
+    });
+    let r = app
+        .http
+        .post(format!("{url}/root"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&body)?)
+        .send()
+        .await
+        .with_context(|| format!("asking the attester at {url}"))?;
+    let (status, answer) = (r.status(), r.bytes().await?);
+    ensure!(
+        status.is_success(),
+        "the attester at {url} answers {status}: {}",
+        String::from_utf8_lossy(&answer)
+    );
+    let answer: Value = serde_json::from_slice(&answer)?;
+    Ok(serde_json::from_value(answer["attestation"].clone())?)
 }
 
 /// As the ledger's guardian, puts it in an emergency once the indexer finds a proved root it does not derive: no

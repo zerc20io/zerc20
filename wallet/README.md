@@ -17,7 +17,7 @@ How an app uses the SDK is at [docs.zerc20.io](https://docs.zerc20.io/developers
 
 **Nothing secret leaves the device unencrypted.**
 
-- JoinSplit proofs are made here.
+- JoinSplit and rage exit proofs are made here.
 - The attester and the merge prover get a witness sealed to their enclave. The wallet takes the enclave's key only
   from an attestation document that chains to the AWS Nitro root and measures the published PCR0.
 - `Wallet.open` refuses a network that would weaken this: plain HTTP, or a development enclave, off the local chain.

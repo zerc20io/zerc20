@@ -1,5 +1,6 @@
 import { type Hex, encodePacked, keccak256 } from 'viem';
 import { expect, test } from 'vitest';
+import { burnAddressFor, core, initCore } from '../src/core.js';
 import { walkBack } from '../src/rageExit.js';
 
 type Fields = [bigint, bigint, bigint, bigint];
@@ -32,3 +33,17 @@ test('a rage exit walks back from a far checkpoint a segment at a time, each cal
     expect(list.slice(0, end - index).reduce(next, BigInt(before[0]))).toBe(checkpoints.get(end));
   }
 });
+
+test('a rage exit is signed for the burn address its key and salt give and the nullifier that spends the deposit, with no private key in its witness', async () => {
+  await initCore();
+  const key = core.spendKey(new Uint8Array(32).fill(7)) as { secret: Hex; publicKey: Hex; nullifyingKey: Hex };
+  const burn = await burnAddressFor(5n, key.publicKey);
+  const { statement, witness } = JSON.parse(core.signRageExit(key.secret, 5n, 3n, burn.salt)) as {
+    statement: Record<string, Hex>;
+    witness: object;
+  };
+  expect(Object.values(statement).map(BigInt)).toEqual(
+    [core.nullifier(5n, 3n, key.nullifyingKey), 5n, 3n, burn.address].map(BigInt),
+  );
+  expect(Object.keys(witness).sort()).toEqual(['auth_key', 'burn_salt', 'nullifying_key', 'signature']);
+}, 120_000);

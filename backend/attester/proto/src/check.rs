@@ -4,7 +4,10 @@
 //!
 //! A witness carries no private key. Each input carries its owner's signing key and nullifying key, which give the
 //! owner's public key, and the owner's signature on the statement (`zerc20_zkp::auth`). So whoever opens a witness, an
-//! attester or the merge prover, can spend nothing its owner did not sign.
+//! attester or the merge prover, can spend nothing its owner did not sign. A rage exit's witness is the same.
+//!
+//! A root transition has no owner and nothing secret: its witness is the tree's frontier and the commitments, and
+//! [`root_transition`] appends them itself.
 //!
 //! The host relays what [`transact`] and [`merge`] answer, and may replay a sealed witness under statements of its own
 //! choosing. So a witness that does not parse gets one error, and anything else wrong gets [`MISMATCH`], whatever the
@@ -15,20 +18,22 @@
 //! on, so the time an answer takes tells which inputs are burns and whether a transact's second input is padding. A
 //! merge's owners do not sign its ASP root, which no note reads, so a merge of notes alone proves any ASP root, and
 //! one with a burn does not.
-use crate::{Merge, Transact};
-use alloy_primitives::U256;
+use crate::{Merge, RageExit, RootTransition, Transact};
+use alloy_primitives::{Bytes, U256};
 use alloy_sol_types::SolStruct;
 use serde::{Deserialize, Serialize};
 use zerc20_zkp::ark_bn254::Fr;
 use zerc20_zkp::ark_ec::AffineRepr;
 use zerc20_zkp::ark_ff::{BigInt, PrimeField};
 use zerc20_zkp::auth::{self, AuthKey, AuthSecret};
-use zerc20_zkp::commitments::{asp_leaf, note_leaf, transfer_leaf};
+use zerc20_zkp::commitments::{
+    COMMITMENT_FIELDS, asp_leaf, commitment_leaf, note_leaf, transfer_leaf,
+};
 use zerc20_zkp::poseidon::{self, POSEIDON2};
 use zerc20_zkp::primitives::{
-    burn_address, dummy_nullifier, note_hash, nullifier, nullifier_chain, public_key,
+    burn_address, dummy_nullifier, hash_chain, note_hash, nullifier, nullifier_chain, public_key,
 };
-use zerc20_zkp::tree::TREE_HEIGHT;
+use zerc20_zkp::tree::{IncrementalTree, TREE_HEIGHT};
 
 pub type Error = &'static str;
 
@@ -42,6 +47,8 @@ const AMOUNT_BITS: usize = 248;
 const ADDRESS_BITS: usize = 160;
 const TOKEN_ID_BITS: usize = 32;
 const CHAIN_ID_BITS: usize = 64;
+// `Protocol.HASH_CHAIN_BOUND`
+const HASH_CHAIN_BITS: usize = 248;
 
 /// An owner's signature (`zerc20_zkp::auth::Signature`): the nonce point `[x, y]` and `s`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +143,42 @@ pub struct MergeWitness {
     pub out_salt: U256,
 }
 
+/// A rage exit's witness: the keys of the burn address's owner in place of the private key, the salt of the address,
+/// and the owner's signature on the exit.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct RageExitWitness {
+    /// The owner's signing key, `[x, y]`.
+    pub auth_key: [U256; 2],
+    pub nullifying_key: U256,
+    pub burn_salt: U256,
+    #[serde(default)]
+    pub signature: Signature,
+}
+
+/// A root transition's witness.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RootWitness {
+    /// The tree at `oldIndex` leaves: at each level, the root of the full subtree left of position `oldIndex`, read
+    /// only where `oldIndex` has that bit set.
+    pub frontier: [U256; TREE_HEIGHT],
+    /// The commitments at `oldIndex..newIndex`, in order, each as the ledger's four fields.
+    pub commitments: Vec<[U256; COMMITMENT_FIELDS]>,
+    /// A first part of the move, which the enclave asked has signed: `frontier` and `commitments` are then those of
+    /// the rest, from where the part ends. A move over any number of commitments is attested this way in requests of
+    /// a bounded size, each resting on the one before.
+    #[serde(default)]
+    pub proved: Option<Proved>,
+}
+
+/// The root state a first part of a move reaches, and the enclave's signature on the move from `oldIndex` to it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Proved {
+    pub index: u64,
+    pub hash_chain: U256,
+    pub root: U256,
+    pub attestation: Bytes,
+}
+
 /// The public inputs every spend is checked against.
 struct Public {
     token: Fr,
@@ -180,9 +223,84 @@ pub fn merge(s: &Merge, witness: &[u8]) -> Result<(), Error> {
     proved().map_err(|_| MISMATCH)
 }
 
+/// Whether `witness` proves `s`, signed by the owner of the burn address; [`MISMATCH`] for anything wrong but a witness
+/// that does not parse. The deposit itself, its sender and its value are the ledger's to authenticate, as for the
+/// proof.
+pub fn rage_exit(s: &RageExit, witness: &[u8]) -> Result<(), Error> {
+    let w: RageExitWitness = serde_json::from_slice(witness).map_err(|_| "malformed witness")?;
+    let proved = || {
+        if rage_exit_statement(s, &w)? != *s {
+            return Err(MISMATCH);
+        }
+        signed(&w.auth_key, rage_exit_message(s), &w.signature)
+    };
+    proved().map_err(|_| MISMATCH)
+}
+
+/// The statement `w` proves for the deposit at `s.commitmentIndex` on `s.chainId`: the burn address its keys own and
+/// that deposit's nullifier, which is the one JoinSplit spends it under. The signature is left to [`rage_exit`], so a
+/// wallet can sign what this returns.
+pub fn rage_exit_statement(s: &RageExit, w: &RageExitWitness) -> Result<RageExit, Error> {
+    if !below(s.chainId, CHAIN_ID_BITS) || !below(s.commitmentIndex, TREE_HEIGHT) {
+        return Err("chainId or commitmentIndex is out of range");
+    }
+    let (chain, nk) = (fr(s.chainId)?, fr(w.nullifying_key)?);
+    let pk = public_key(auth::auth_key_hash(&auth_key(&w.auth_key)?), nk);
+    let address =
+        burn_address(chain, pk, fr(w.burn_salt)?).ok_or("a burn salt misses the proof of work")?;
+    Ok(RageExit {
+        nullifier: u256(nullifier(chain, fr(s.commitmentIndex)?, nk)),
+        chainId: s.chainId,
+        commitmentIndex: s.commitmentIndex,
+        burnAddress: u256(address),
+    })
+}
+
+/// Whether appending `w.commitments` to the tree `w.frontier` gives, moves the root state as `s` says: the frontier is
+/// the tree of `oldRoot` at `oldIndex` leaves, and each commitment in turn adds its leaf and extends the hash chain.
+/// The ledger holds the hash chain, so it decides which commitments those are.
+pub fn root_transition(s: &RootTransition, w: &RootWitness) -> Result<(), Error> {
+    if s.newIndex > 1 << TREE_HEIGHT || !below(s.oldHashChain, HASH_CHAIN_BITS) {
+        return Err("a root state is out of range");
+    }
+    if s.oldIndex >= s.newIndex || (s.newIndex - s.oldIndex) as usize != w.commitments.len() {
+        return Err("the commitments are not those between the two indices");
+    }
+    let frontier = w
+        .frontier
+        .iter()
+        .map(|n| fr(*n))
+        .collect::<Result<Vec<_>, _>>()?;
+    let frontier: [Fr; TREE_HEIGHT] = frontier.try_into().map_err(|_| "a frontier has 32 nodes")?;
+    let mut tree = IncrementalTree::from_frontier(s.oldIndex, frontier);
+    if tree.root != fr(s.oldRoot)? {
+        return Err("the frontier is not the tree of oldRoot");
+    }
+    let mut chain = fr(s.oldHashChain)?;
+    for commitment in &w.commitments {
+        let fields = [
+            fr(commitment[0])?,
+            fr(commitment[1])?,
+            fr(commitment[2])?,
+            fr(commitment[3])?,
+        ];
+        tree.append(commitment_leaf(&fields));
+        chain = hash_chain(chain, &fields);
+    }
+    if u256(tree.root) != s.newRoot || u256(chain) != s.newHashChain {
+        return Err("the commitments do not give the new root state");
+    }
+    Ok(())
+}
+
 /// What the owner of each of a transact's inputs signs.
 pub fn transact_message(s: &Transact) -> Fr {
-    auth::transact_message(s.eip712_hash_struct().0)
+    auth::statement_message(s.eip712_hash_struct().0)
+}
+
+/// What the owner of a burn address signs to exit a deposit to it.
+pub fn rage_exit_message(s: &RageExit) -> Fr {
+    auth::statement_message(s.eip712_hash_struct().0)
 }
 
 /// What the owner of each of a merge's inputs signs: its nullifiers, its fee and the output note's owner and salt.
@@ -998,5 +1116,190 @@ pub mod tests {
             merge_outputs(&s, &w),
             Err("the merged value is out of range")
         );
+    }
+
+    /// The exit of the deposit at ledger index 0 to `SK`'s burn address, signed by `SK`.
+    pub fn exit() -> (RageExit, RageExitWitness) {
+        let k = keys();
+        let mut w = RageExitWitness {
+            auth_key: auth_key_of(&k),
+            nullifying_key: u256(k.nullifying_key),
+            burn_salt: n(BURN_SALT),
+            signature: Signature::default(),
+        };
+        let asked = RageExit {
+            chainId: n(CHAIN),
+            ..Default::default()
+        };
+        let s = rage_exit_statement(&asked, &w).unwrap();
+        w.signature = sign(k.auth_secret, rage_exit_message(&s));
+        (s, w)
+    }
+
+    #[test]
+    fn a_rage_exit_is_the_one_its_circuit_proves() {
+        let (s, w) = exit();
+        // contracts/test/RageExitFixture.sol: the public signals of a real proof for the same key, salt and index
+        let address = "0x96aC69527F3b2c96fad588F3E1818c2CAC995D51";
+        let nullifier =
+            "18410949384160435758694333626671077426953829867143704004193453713309685341282";
+        assert_eq!(s.burnAddress, address.parse::<U256>().unwrap());
+        assert_eq!(s.nullifier, nullifier.parse::<U256>().unwrap());
+        assert_eq!(rage_exit(&s, &bytes(&w)), Ok(()));
+    }
+
+    #[test]
+    fn rejects_invalid_rage_exits() {
+        let (s, w) = exit();
+        let refused = |s: &RageExit, w: &RageExitWitness| {
+            assert_eq!(rage_exit(s, &bytes(w)), Err(MISMATCH));
+        };
+        // another deposit to the same address has another nullifier, and the owner signed this one's
+        let mut other = s.clone();
+        other.commitmentIndex = n(1);
+        refused(&other, &w);
+        let mut other = s.clone();
+        other.nullifier += n(1);
+        refused(&other, &w);
+        let mut other = s.clone();
+        other.burnAddress += n(1);
+        refused(&other, &w);
+        // the address is bound to its chain
+        let mut other = s.clone();
+        other.chainId = n(2);
+        refused(&other, &w);
+
+        // keys that do not own the address
+        let mut stranger = w.clone();
+        stranger.nullifying_key += n(1);
+        refused(&s, &stranger);
+        let thief = Keys::of(Fr::from(SK + 1));
+        let mut stranger = w.clone();
+        stranger.auth_key = auth_key_of(&thief);
+        refused(&s, &stranger);
+        let mut unsalted = w.clone();
+        unsalted.burn_salt += n(1);
+        refused(&s, &unsalted);
+
+        // the owner's keys without the owner's signature, as whoever reads a view key holds them
+        let mut unsigned = w.clone();
+        unsigned.signature = Signature::default();
+        refused(&s, &unsigned);
+        let mut forged = w.clone();
+        forged.signature = sign(thief.auth_secret, rage_exit_message(&s));
+        refused(&s, &forged);
+        // a signature on a transact is none on an exit
+        let mut reused = w.clone();
+        reused.signature = sign(keys().auth_secret, transact_message(&statement(&tree())));
+        refused(&s, &reused);
+
+        assert_eq!(rage_exit(&s, b"{}"), Err("malformed witness"));
+    }
+
+    /// The move over `added` commitments from a tree of `before`, with that tree's frontier.
+    pub fn transition(before: u64, added: u64) -> (RootTransition, RootWitness) {
+        let commitment = |i: u64| {
+            [
+                Fr::from(i),
+                Fr::from(i + 100),
+                Fr::from(i + 200),
+                -Fr::from(i + 1),
+            ]
+        };
+        let mut tree = IncrementalTree::default();
+        let mut chain = Fr::from(0);
+        let mut old = None;
+        for i in 0..before + added {
+            if i == before {
+                old = Some((chain, tree.root, tree.frontier().1));
+            }
+            tree.append(commitment_leaf(&commitment(i)));
+            chain = hash_chain(chain, &commitment(i));
+        }
+        let (old_chain, old_root, frontier) = old.unwrap();
+        let s = RootTransition {
+            oldIndex: before,
+            oldHashChain: u256(old_chain),
+            oldRoot: u256(old_root),
+            newIndex: before + added,
+            newHashChain: u256(chain),
+            newRoot: u256(tree.root),
+        };
+        let commitments = (before..before + added)
+            .map(|i| commitment(i).map(u256))
+            .collect();
+        (
+            s,
+            RootWitness {
+                frontier: frontier.map(u256),
+                commitments,
+                proved: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_root_transition_appends_its_commitments() {
+        // from the empty tree, from a full subtree, and from a tree with nodes at several levels
+        for (before, added) in [(0, 1), (0, 5), (4, 4), (11, 6), (5, 1)] {
+            let (s, w) = transition(before, added);
+            assert_eq!(root_transition(&s, &w), Ok(()), "{before} + {added}");
+        }
+        // The root reads the frontier only where the index has a bit set, and an append writes a level before any
+        // later one reads it: what lies at the other levels changes nothing.
+        let (s, mut w) = transition(5, 9); // 5 = 0b101
+        for level in [1, 3, 31] {
+            w.frontier[level] = n(999);
+        }
+        assert_eq!(root_transition(&s, &w), Ok(()));
+    }
+
+    #[test]
+    fn rejects_invalid_root_transitions() {
+        let (s, w) = transition(5, 3);
+        let mut forged = s.clone();
+        forged.newRoot += n(1);
+        assert!(root_transition(&forged, &w).is_err());
+        let mut forged = s.clone();
+        forged.newHashChain += n(1);
+        assert!(root_transition(&forged, &w).is_err());
+        let mut forged = s.clone();
+        forged.oldHashChain += n(1);
+        assert!(root_transition(&forged, &w).is_err());
+
+        // a frontier of another tree, which would let the commitments land on leaves the ledger never had
+        for level in [0, 2] {
+            let mut other = w.clone();
+            other.frontier[level] += n(1);
+            assert_eq!(
+                root_transition(&s, &other),
+                Err("the frontier is not the tree of oldRoot")
+            );
+        }
+        let mut forged = s.clone();
+        forged.oldRoot += n(1);
+        assert!(root_transition(&forged, &w).is_err());
+
+        // other commitments, another order, one too few, and none at all
+        let mut other = w.clone();
+        other.commitments[1][3] += n(1);
+        assert!(root_transition(&s, &other).is_err());
+        let mut other = w.clone();
+        other.commitments.swap(0, 1);
+        assert!(root_transition(&s, &other).is_err());
+        let mut other = w.clone();
+        other.commitments.pop();
+        assert!(root_transition(&s, &other).is_err());
+        let mut still = s.clone();
+        still.newIndex = still.oldIndex;
+        still.newRoot = still.oldRoot;
+        still.newHashChain = still.oldHashChain;
+        let mut none = w.clone();
+        none.commitments.clear();
+        assert!(root_transition(&still, &none).is_err());
+        // a commitment field the ledger's circuit could not read
+        let mut other = w.clone();
+        other.commitments[0][0] = U256::MAX;
+        assert!(root_transition(&s, &other).is_err());
     }
 }

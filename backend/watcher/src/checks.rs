@@ -5,6 +5,7 @@ use alloy::sol_types::SolEvent;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use zerc20_common::contracts::IAccessManager::{OperationScheduled, RoleGranted};
+use zerc20_common::contracts::IAttesterRegistry::{ImageAllowed, ImageRevoked};
 use zerc20_common::contracts::IUpgradeable::Upgraded;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,8 +84,8 @@ pub fn emergency(bound: u64) -> Option<Alert> {
     })
 }
 
-/// The attester's default `FALLBACK_SECS`: from then on it screens withdrawals by the Blocklist alone, as the ASP does
-/// deposits already.
+/// The transact relayer's default `FALLBACK_SECS`: from then on it screens withdrawals by the Blocklist alone, as the
+/// ASP does deposits already.
 const CHAINALYSIS_DOWN: Duration = Duration::from_secs(300);
 
 /// Chainalysis not answering the ASP's probe, `down` long. One key serves every chain, so it speaks for all of them.
@@ -101,6 +102,18 @@ pub fn chainalysis(down: Duration) -> Option<Alert> {
     })
 }
 
+/// The attester's enclave signs with a key the registry does not hold: every proof needs its signature, so nothing but
+/// wraps and transfers goes through until someone registers it.
+pub fn unregistered(key: Address) -> Alert {
+    Alert::critical(
+        "attester",
+        format!(
+            "the attester's enclave signs as {key}, which the registry does not hold: no spend, exit or root goes \
+             through until its attestation document is registered (backend/attester/scripts/register.sh)"
+        ),
+    )
+}
+
 pub fn low(name: &str, account: Address, balance: U256, min: U256) -> Option<Alert> {
     (balance < min).then(|| {
         Alert::warning(
@@ -110,8 +123,8 @@ pub fn low(name: &str, account: Address, balance: U256, min: U256) -> Option<Ale
     })
 }
 
-/// What a governance event says, for a person to judge within the delay: a call scheduled on the AccessManager, a
-/// role granted, or a contract upgraded. `names` names the contracts watched; `now` is Unix seconds.
+/// What a governance event says, for a person to judge: a call scheduled on the AccessManager, within its delay, a
+/// role granted, a contract upgraded, or an attester image allowed or revoked, which no delay holds back. `names` names the contracts watched; `now` is Unix seconds.
 pub fn governance(log: &Log, names: &[(&str, Address)], now: u64) -> Option<Alert> {
     let name = |a: Address| match names.iter().find(|(_, x)| *x == a) {
         Some((n, _)) => format!("{n} ({a})"),
@@ -160,6 +173,20 @@ pub fn governance(log: &Log, names: &[(&str, Address)], now: u64) -> Option<Aler
                 e.implementation
             )
         }
+        ImageAllowed::SIGNATURE_HASH => {
+            let e = ImageAllowed::decode_log_data(log.data()).ok()?;
+            format!(
+                "{} allows the attester image that measures PCR0 {}: what its enclaves sign stands beside every \
+                 proof from now on, so it must be a PCR0 the releases publish",
+                name(log.address()),
+                e.pcr0
+            )
+        }
+        ImageRevoked::SIGNATURE_HASH => format!(
+            "{} revokes the attester image {} (the hash of its PCR0): none of its enclaves signs any more",
+            name(log.address()),
+            log.topics().get(1)?
+        ),
         _ => return None,
     };
     Some(Alert::critical(
@@ -211,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn chainalysis_down_once_the_attester_falls_back() {
+    fn chainalysis_down_once_the_relayer_falls_back() {
         assert_eq!(chainalysis(Duration::ZERO), None);
         assert_eq!(chainalysis(Duration::from_secs(299)), None);
         let a = chainalysis(Duration::from_secs(420)).unwrap();
@@ -291,6 +318,22 @@ mod tests {
             "{}",
             a.text
         );
+
+        let registry = Address::repeat_byte(4);
+        let allowed = ImageAllowed {
+            image: alloy::primitives::B256::repeat_byte(7),
+            pcr0: vec![0xab; 48].into(),
+        };
+        let a = governance(&log(registry, allowed.encode_log_data()), &names, 1_000).unwrap();
+        assert!(a.critical && a.text.contains(&format!("PCR0 0x{}", "ab".repeat(48))));
+        let revoked = ImageRevoked {
+            image: alloy::primitives::B256::repeat_byte(7),
+        };
+        let a = governance(&log(registry, revoked.encode_log_data()), &names, 1_000).unwrap();
+        assert!(a.text.contains(&format!(
+            "revokes the attester image {}",
+            alloy::primitives::B256::repeat_byte(7)
+        )));
 
         let other = log(
             manager,

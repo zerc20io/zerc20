@@ -1,4 +1,4 @@
-//! Chainalysis's risk screening, which asp asks about deposit senders and the attester's host about withdrawal
+//! Chainalysis's risk screening, which asp asks about deposit senders and the transact relayer about withdrawal
 //! recipients.
 use crate::Chain;
 use alloy::primitives::Address;

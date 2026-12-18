@@ -5,6 +5,7 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
+import {AttesterRegistry} from "../src/AttesterRegistry.sol";
 import {CommitmentLedger} from "../src/CommitmentLedger.sol";
 import {Verifier} from "../src/Verifier.sol";
 import {ZERC20} from "../src/ZERC20.sol";
@@ -17,6 +18,7 @@ import {MergeDeciderVerifier} from "../src/verifiers/generated/MergeNovaVerifier
 import {RageExitGroth16Verifier} from "../src/verifiers/generated/RageExitGroth16Verifier.sol";
 import {BURN_NULLIFIER} from "./RageExitFixture.sol";
 import {AcceptAll} from "./mocks/AcceptAll.sol";
+import {DEV_PCR0} from "./mocks/DevNitroValidator.sol";
 import {MockToken} from "./mocks/MockToken.sol";
 import {ProtocolTest} from "./utils/ProtocolTest.sol";
 
@@ -271,7 +273,7 @@ contract VerifierTest is ProtocolTest {
 
         Verifier.TransactRequest memory tampered = _signals(1 ether, bob, 120);
         tampered.publicSignals.withdrawIntent = Protocol.UNWRAP_INTENT; // the attester signed a mint
-        vm.expectPartialRevert(Verifier.UnauthorizedAttestation.selector);
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
         verifier.transact(tampered);
     }
 
@@ -280,48 +282,38 @@ contract VerifierTest is ProtocolTest {
     function test_transactAndMergeNeedAnAttestation() public {
         Verifier.TransactRequest memory tampered = _signals(1 ether, bob, 90);
         tampered.publicSignals.withdrawAmount = 2 ether; // the attester signed 1 ether
-        vm.expectPartialRevert(Verifier.UnauthorizedAttestation.selector);
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
         verifier.transact(tampered);
 
         (address stranger, uint256 strangerKey) = makeAddrAndKey("stranger");
         Verifier.TransactRequest memory forged = _signals(1 ether, bob, 90);
         forged.attestation = _attest(strangerKey, keccak256(abi.encode(TRANSACT_TYPEHASH, forged.publicSignals)));
-        vm.expectRevert(abi.encodeWithSelector(Verifier.UnauthorizedAttestation.selector, stranger));
+        vm.expectRevert(abi.encodeWithSelector(AttesterRegistry.UnauthorizedAttestation.selector, stranger));
         verifier.transact(forged);
 
         Verifier.TransactRequest memory r = _signals(1 ether, bob, 90);
-        vm.expectEmit(address(verifier));
-        emit Verifier.AttesterSet(attester, false);
-        verifier.revokeAttester(attester); // revoking kills outstanding signatures
-        vm.expectRevert(abi.encodeWithSelector(Verifier.UnauthorizedAttestation.selector, attester));
+        registry.revokeImage(keccak256(DEV_PCR0)); // revoking kills outstanding signatures
+        vm.expectRevert(abi.encodeWithSelector(AttesterRegistry.UnauthorizedAttestation.selector, attester));
         verifier.transact(r);
-        vm.expectEmit(address(verifier));
-        emit Verifier.AttesterSet(attester, true);
-        verifier.addAttester(attester);
+        registry.allowImage(DEV_PCR0);
         verifier.transact(r);
 
         Verifier.MergeRequest memory m = _mergeRequest(_two(93, 94));
         m.nullifiers[0] = 95; // the attester signed nullifier 93
-        vm.expectPartialRevert(Verifier.UnauthorizedAttestation.selector);
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
         verifier.merge(m);
-
-        vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, alice));
-        verifier.addAttester(alice);
-        vm.expectRevert(Verifier.ZeroAddress.selector);
-        verifier.addAttester(address(0));
     }
 
-    function test_anAttestationIsBoundToThisChainAndVerifier() public {
+    function test_anAttestationIsBoundToThisChainAndRegistry() public {
         Verifier.TransactSignals memory s = _transactSignals(1 ether, bob, 10);
         bytes32 structHash = keccak256(abi.encode(TRANSACT_TYPEHASH, s));
         Verifier.TransactRequest memory r = _attested(s);
 
-        r.attestation = _attestUnder(block.chainid + 1, address(verifier), structHash);
-        vm.expectPartialRevert(Verifier.UnauthorizedAttestation.selector);
+        r.attestation = _attestUnder(block.chainid + 1, address(registry), structHash);
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
         verifier.transact(r);
         r.attestation = _attestUnder(block.chainid, address(0xBEEF), structHash);
-        vm.expectPartialRevert(Verifier.UnauthorizedAttestation.selector);
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
         verifier.transact(r);
 
         r.attestation = new bytes(10);
@@ -337,7 +329,7 @@ contract VerifierTest is ProtocolTest {
         bytes32 domain = keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
-                keccak256("zERC20 Verifier"),
+                keccak256("zERC20 Attester"),
                 keccak256("1"),
                 chainId,
                 verifyingContract
@@ -421,11 +413,11 @@ contract VerifierTest is ProtocolTest {
 
         Verifier.MergeRequest memory raised = _paidMerge(nullifiers, 1 ether, bob);
         raised.fee = 2 ether; // the attester signed 1 ether
-        vm.expectPartialRevert(Verifier.UnauthorizedAttestation.selector);
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
         verifier.merge(raised);
         Verifier.MergeRequest memory redirected = _paidMerge(nullifiers, 1 ether, bob);
         redirected.feeRecipient = uint256(uint160(alice));
-        vm.expectPartialRevert(Verifier.UnauthorizedAttestation.selector);
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
         verifier.merge(redirected);
     }
 
@@ -500,6 +492,32 @@ contract VerifierTest is ProtocolTest {
         verifier.rageExit(_rageExit(end, 0, commits));
     }
 
+    function test_rageExitNeedsAnAttestersSignatureOverTheSameExit() public {
+        uint256[4][] memory commits = _burnDeposit();
+        (uint64 end,) = ledger.reserveHashChain();
+        Verifier.RageExitRequest memory r = _rageExit(end, 0, commits);
+        bytes memory attestation = r.attestation;
+
+        // The proof is real, so it alone is what a broken rage exit circuit would give for any deposit.
+        (address stranger, uint256 strangerKey) = makeAddrAndKey("stranger");
+        r.attestation = _rageExitAttestation(strangerKey, r);
+        vm.expectRevert(abi.encodeWithSelector(AttesterRegistry.UnauthorizedAttestation.selector, stranger));
+        verifier.rageExit(r);
+
+        r.attestation = attestation;
+        r.nullifier += 1; // the attester signed the deposit's one nullifier, so no second exit of it
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
+        verifier.rageExit(r);
+
+        r.nullifier -= 1;
+        registry.revokeImage(keccak256(DEV_PCR0));
+        vm.expectRevert(abi.encodeWithSelector(AttesterRegistry.UnauthorizedAttestation.selector, attester));
+        verifier.rageExit(r);
+        registry.allowImage(DEV_PCR0);
+        verifier.rageExit(r);
+        assertEq(token.balanceOf(alice), 1 ether);
+    }
+
     function test_rageExitWalksBackOverLaterCommits() public {
         uint256[4][] memory deposit = _burnDeposit();
         vm.prank(address(verifier));
@@ -527,6 +545,7 @@ contract VerifierTest is ProtocolTest {
 
         Verifier.RageExitRequest memory wrongNullifier = _rageExit(end, 0, commits);
         wrongNullifier.nullifier += 1;
+        wrongNullifier.attestation = _rageExitAttestation(attesterKey, wrongNullifier);
         vm.expectRevert(Verifier.InvalidProof.selector);
         verifier.rageExit(wrongNullifier);
         wrongNullifier.nullifier = Protocol.FIELD_MODULUS;
@@ -625,7 +644,7 @@ contract VerifierTest is ProtocolTest {
         assertTrue(verifier.aspRootAccepted(Protocol.FIELD_MODULUS - 1));
     }
 
-    function test_revokingThePublisherOrAnAttesterStopsSpends() public {
+    function test_revokingThePublisherOrTheAttestersImageStopsSpends() public {
         Verifier.TransactRequest memory r = _signals(1 ether, bob, 110);
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, alice));
@@ -642,12 +661,9 @@ contract VerifierTest is ProtocolTest {
 
         verifier.setAspPublisher(address(this));
         verifier.publishAspRoot(1);
-        vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, alice));
-        verifier.revokeAttester(attester);
-        verifier.revokeAttester(attester);
-        assertFalse(verifier.isAttester(attester));
-        vm.expectRevert(abi.encodeWithSelector(Verifier.UnauthorizedAttestation.selector, attester));
+        registry.revokeImage(keccak256(DEV_PCR0));
+        assertFalse(registry.isAttester(attester));
+        vm.expectRevert(abi.encodeWithSelector(AttesterRegistry.UnauthorizedAttestation.selector, attester));
         verifier.transact(r);
     }
 

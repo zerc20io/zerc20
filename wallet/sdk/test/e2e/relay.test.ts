@@ -1,8 +1,7 @@
 // A withdrawal whose relay answer is lost, as when the page closes right after the request leaves, resumed by the
 // wallet opened again from what the first one saved. Its own request lands meanwhile, so relaying it again reverts on a
 // nullifier spent already. The wallet relays it again until the indexer shows that spend, rather than proving and
-// attesting again, which spends the notes' screenings at the attester and fails, once tried enough, a withdrawal that
-// landed. Its input is the change of a withdrawal just before, not final yet, as a second withdrawal soon after a
+// attesting again, which fails, once tried enough, a withdrawal that landed. Its input is the change of a withdrawal just before, not final yet, as a second withdrawal soon after a
 // first spends, and the indexer's status trails the chain by seconds, as a polled one behind a cache does: the spend
 // counts though sync watches no input before it is final. Run through scripts/e2e.sh. It replaces `fetch` for the
 // whole file.

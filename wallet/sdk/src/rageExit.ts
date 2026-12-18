@@ -1,8 +1,9 @@
-// Rage exit: a burn deposit refunded to its sender with nothing but the chain and the indexer's public pages, for
-// when the ASP, the attester or root proving stop. The ledger authenticates the deposit itself, by re-hashing the
-// commitments from it up to a checkpoint; a long way is walked back one transaction of commitments at a time. A deposit
-// address's refunds, the rage exit's and any other, go where its refund signer, a key of this wallet's, signs for; and
-// what reaches one is deposited without the deposit relayer by a flush of its own.
+// Rage exit: a burn deposit refunded to its sender with the chain, the indexer's public pages and the signature of one
+// registered attester, which any enclave running an allowed image is: for when the ASP or root proving stop. The
+// ledger authenticates the deposit itself, by re-hashing the commitments from it up to a checkpoint; a long way is
+// walked back one transaction of commitments at a time. A deposit address's refunds, the rage exit's and any other, go
+// where its refund signer, a key of this wallet's, signs for; and what reaches one is deposited without the deposit
+// relayer by a flush of its own.
 
 import {
   type Address,
@@ -31,6 +32,7 @@ import { core } from './core.js';
 import { fail, guard } from './errors.js';
 import { prove } from './prove.js';
 import { PAGE } from './servers.js';
+import { attest } from './services.js';
 import type { DepositAddressReceipt, DepositRecord } from './state.js';
 
 /** Commitments per transaction: about a thousand fit in the 128 KB transaction size limit. */
@@ -183,6 +185,9 @@ const call3 = ({ address, abi, functionName, args }: Call) => ({
   callData: encodeFunctionData({ abi, functionName, args }),
 });
 
+/** The rage exit proof's public signals, in its order, by their names in the statement the attester signs. */
+const SIGNALS = ['nullifier', 'chainId', 'commitmentIndex', 'burnAddress'] as const;
+
 /** Refunds the deposit at `index` of `record` to its sender, sent by `route.from` or the account's own wallet, which
  * pays the gas. A deposit address sends it on in the same transaction (Multicall3), so that nothing is left on it
  * between two: one of this wallet's to `route.to`, a point of sale's to the refund address its payer named. */
@@ -190,6 +195,18 @@ export async function rageExit(ctx: Ctx, record: DepositRecord, index: number, r
   const c = chainCtx(ctx, record.chainId);
   const found = record.found.find((f) => f.index === index) ?? fail('invalid', `no deposit at ${index}`);
   if (found.spent) fail('invalid', 'the deposit is already spent');
+  const key = spendKey(ctx);
+  // the attester's own check, run here first. What it is sent holds no private key, only what the key derives and the
+  // owner's signature on this exit.
+  let signed: { statement: Record<(typeof SIGNALS)[number], Hex>; witness: unknown };
+  try {
+    signed = JSON.parse(core.signRageExit(key.secret, record.chainId, BigInt(index), record.salt)) as typeof signed;
+  } catch (e) {
+    return fail('invalid', `the attester would refuse this exit: ${(e as Error).message}`);
+  }
+  const { statement } = signed;
+  // asked before any transaction, so that an attester that refuses or does not answer costs no gas
+  const attestation = await attest(c.chain, 'rage-exit', statement, JSON.stringify(signed.witness));
   const hashes: Hex[] = [];
   const { send, account } = await sender(ctx, c, route.from, hashes);
 
@@ -208,31 +225,38 @@ export async function rageExit(ctx: Ctx, record: DepositRecord, index: number, r
     args: [BigInt(end), BigInt(prev), segment],
   });
 
-  const key = spendKey(ctx);
+  // the deposit's commitment, which the ledger just authenticated: `tag, sender, burn address, amount`
+  const [, from, to, amount] = list[0];
+  // the verifier checks the attestation against the ledger's burn address, and the attester signed this record's
+  if (to !== BigInt(statement.burnAddress))
+    fail('indexer-mismatch', `the deposit at ${index} is not to ${record.address}`);
+
   const { proof, signals } = await prove(
     ctx.network.circuits.rageexit,
     {
       chain_id: `${record.chainId}`,
       commitment_index: `${index}`,
-      burn_address: BigInt(record.address).toString(),
+      burn_address: `${to}`,
       private_key: key.secret,
       auth_key_hash: key.authKeyHash,
       burn_salt: record.salt,
     },
     ctx.fetch,
   );
+  // the verifier checks the attestation against the proof's signals
+  if (SIGNALS.some((k, i) => BigInt(statement[k]) !== signals[i]))
+    fail('invalid', 'the proof and the statement disagree');
   const request = {
     checkpointIndex: BigInt(end),
     prevHashChain: BigInt(prev),
     commitments: segment,
     nullifier: signals[0],
     proof,
+    attestation,
   };
   const exit: Call = { address: c.config.verifier, abi: verifierAbi, functionName: 'rageExit', args: [request] };
-  // the deposit's commitment, which the ledger just authenticated: `tag, sender, burn address, amount`. A point of sale
-  // registers its deposit addresses without telling this wallet, and a record restored from storage no longer knows
-  // its own, so whether the sender is one is read on chain.
-  const [, from, , amount] = list[0];
+  // A point of sale registers its deposit addresses without telling this wallet, and a record restored from storage
+  // does not know its own, so whether the sender is one is read on chain.
   const depositor = numberToHex(from, { size: 20 });
   const token = (await c.chain.tokens()).find((t) => t.tokenId === found.tokenId)!;
   const forward = await refundCall(ctx, c, record, depositor, token.address, token.address, route.to);

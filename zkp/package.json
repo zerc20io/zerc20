@@ -26,9 +26,9 @@
   },
   "overrides": {
     "brace-expansion": "5.0.12",
-    "minimatch": "10.2.5",
+    "minimatch": "11.0.12",
     "underscore": "1.13.8",
-    "ws": "8.21.1"
+    "ws": "8.23.1"
   },
   "allowScripts": {
     "blake-hash@2.0.0": true

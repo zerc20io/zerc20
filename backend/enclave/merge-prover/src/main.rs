@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::sync::Arc;
 use zerc20_enclave::nitro::{Nsm, listen};
-use zerc20_merge_prover::{Enclave, PORT, Request};
+use zerc20_merge_prover_enclave::{Enclave, PORT, Request};
 
 // Pinned when the image is built, so PCR0 measures them: the hashes of the merge decider keys it accepts, from
 // `zkp/artifacts/merge/setup.json`.
@@ -20,7 +20,7 @@ fn main() -> Result<()> {
         Arc::new(move |request, body| match request {
             Request::Attestation => {
                 let mut info = enclave.info();
-                info["attestation"] = json!(nsm.attest(enclave.public_key())?);
+                info["attestation"] = json!(nsm.attest(enclave.public_key(), &[])?);
                 Ok(info)
             }
             other => enclave.handle(other, body),

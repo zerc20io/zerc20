@@ -232,7 +232,7 @@ test.concurrent('one chosen deposit turned into a note, the other out by rage ex
     });
   }
 
-  // The other leaves by rage exit: no ASP, no attester, no root, back to Alice's account as zETH.
+  // The other leaves by rage exit: no ASP, no root, an attester's signature alone, back to Alice's account as zETH.
   const zethBalance = () =>
     publicClient.readContract({
       address: zeth.address,

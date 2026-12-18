@@ -2,6 +2,9 @@
 pragma solidity 0.8.37;
 
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Vm} from "forge-std/Vm.sol";
+import {NitroValidator} from "nitro-validator/NitroValidator.sol";
+import {AttesterRegistry} from "../src/AttesterRegistry.sol";
 import {Blocklist} from "../src/Blocklist.sol";
 import {CommitmentLedger} from "../src/CommitmentLedger.sol";
 import {DepositAddressFactory} from "../src/DepositAddress.sol";
@@ -28,11 +31,13 @@ abstract contract ProtocolDeployer {
     }
 
     struct Core {
+        AttesterRegistry registry;
         Blocklist blocklist;
         CommitmentLedger ledger;
         Verifier verifier;
         ZERC20Factory factory;
         DepositAddressFactory depositAddressFactory;
+        address registryImpl;
         address blocklistImpl;
         address ledgerImpl;
         address verifierImpl;
@@ -43,22 +48,51 @@ abstract contract ProtocolDeployer {
 
     ICREATE3Factory internal constant CREATE3 = ICREATE3Factory(CREATE3_FACTORY);
 
+    /// @dev AccessManager roles besides ADMIN_ROLE (0), which keeps every function not assigned to one.
+    uint64 public constant OPERATOR_ROLE = 1;
+    uint64 public constant PAUSER_ROLE = 2;
+
+    Vm private constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    error NotTheDeployer(address broadcaster, address deployer);
+
     string internal deploySalt;
     address internal deployer;
 
-    /// @dev Every proxy is owned by `owner`; no token exists yet.
-    function _deployCore(address owner, ProofVerifiers memory v, address aspPublisher)
-        internal
-        returns (Core memory c)
-    {
+    /// @dev Starts the broadcast of a script that adds to a deployment `expected` made. The deployment's contracts sit
+    ///      in `expected`'s CREATE3 namespace, so another broadcaster would deploy to addresses the deployment does
+    ///      not derive.
+    function _broadcastAs(address expected) internal {
+        VM.startBroadcast();
+        (, deployer,) = VM.readCallers();
+        require(deployer == expected, NotTheDeployer(deployer, expected));
+    }
+
+    /// @dev Every proxy is owned by `owner`; no token exists yet, and the registry takes the attestation documents
+    ///      that `validator` accepts of the enclaves that measure one of `images`.
+    function _deployCore(
+        address owner,
+        ProofVerifiers memory v,
+        address aspPublisher,
+        NitroValidator validator,
+        bytes[] memory images
+    ) internal returns (Core memory c) {
+        // The ledger and the Verifier hold the registry's proxy in their code, so they take its address before it
+        // exists.
+        address registry = _instanceAddress("AttesterRegistry");
+        c.registryImpl = _code(abi.encodePacked(type(AttesterRegistry).creationCode, abi.encode(validator)));
         c.blocklistImpl = _code(type(Blocklist).creationCode);
-        c.ledgerImpl = _code(type(CommitmentLedger).creationCode);
-        c.verifierImpl = _code(type(Verifier).creationCode);
+        c.ledgerImpl = _code(abi.encodePacked(type(CommitmentLedger).creationCode, abi.encode(registry)));
+        c.verifierImpl = _code(abi.encodePacked(type(Verifier).creationCode, abi.encode(registry)));
         c.factoryImpl = _code(type(ZERC20Factory).creationCode);
         c.tokenImpl = _code(type(ZERC20).creationCode);
         c.depositAddressFactoryImpl = _code(type(DepositAddressFactory).creationCode);
 
         ITokenRegistry factory = ITokenRegistry(_instanceAddress("ZERC20Factory"));
+        c.registry = AttesterRegistry(
+            _proxy("AttesterRegistry", c.registryImpl, abi.encodeCall(AttesterRegistry.initialize, (owner, images)))
+        );
+        assert(address(c.registry) == registry);
         c.blocklist = Blocklist(_proxy("Blocklist", c.blocklistImpl, abi.encodeCall(Blocklist.initialize, (owner))));
         c.ledger = CommitmentLedger(
             _proxy(
@@ -84,6 +118,25 @@ abstract contract ProtocolDeployer {
             )
         );
         c.depositAddressFactory = _depositAddressFactory(owner, factory, c.depositAddressFactoryImpl);
+    }
+
+    /// @dev The validator of AWS Nitro attestation documents, with the certificates it has checked. `owner` alone
+    ///      revokes a certificate, and takes one back, so both go through the roles `owner` gives its callers.
+    ///      Its code is the `nitro` profile's build, read from `out-nitro`: `type(...).creationCode` would be this
+    ///      project's build of it, whose check of a document costs about a tenth more gas, close to a
+    ///      transaction's limit.
+    function _nitroValidator(address owner) internal returns (NitroValidator) {
+        address p384 = _code(VM.getCode("out-nitro/P384Verifier.sol/P384Verifier.json"));
+        address certificates = _code(
+            abi.encodePacked(VM.getCode("out-nitro/CertManager.sol/CertManager.json"), abi.encode(p384, owner, owner))
+        );
+        return NitroValidator(
+            _code(
+                abi.encodePacked(
+                    VM.getCode("out-nitro/NitroValidator.sol/NitroValidator.json"), abi.encode(certificates, p384)
+                )
+            )
+        );
     }
 
     /// @dev The deposit address factory owned by `owner` over `registry`, deployed if missing. Its proxy sits at an

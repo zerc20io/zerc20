@@ -20,7 +20,7 @@ export type ErrorCode =
   | 'spent-elsewhere'
   /** The address never registered for private payments: pay it publicly or ask for a receive code. */
   | 'recipient-not-registered'
-  /** The withdrawal's recipient (or a merge's fee recipient) fails the attester's AML screening: withdraw elsewhere. */
+  /** The withdrawal's recipient fails the relayer's AML screening: withdraw elsewhere. */
   | 'recipient-refused'
   /** A contract account: it cannot sign the messages a wallet needs. */
   | 'unsupported-account'

@@ -18,8 +18,8 @@ alloy-primitives = { version = "=1.7.3", features = ["serde"] }
 alloy-sol-types = "=1.7.3"
 anyhow = "=1.0.104"
 hpke = { version = "=0.14.1", default-features = false, features = ["alloc", "x25519", "chacha", "getrandom"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 zerc20-zkp = { path = "../../../zkp", default-features = false }
 
 ciborium = { version = "=0.2.2", optional = true }

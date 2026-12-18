@@ -1,7 +1,10 @@
-# Builds the enclaves' EIFs with backend/eif.sh and prints their PCR0s. A tag enclave-<name>-<PCR0> names the commit
-# that builds a published PCR0, and its push fails here unless this build measures that PCR0: a second machine beside
-# the instance that built the EIF the network runs, with a log anyone with the repository can read. It also runs by
-# hand, and on a pull request that changes the build. The action is pinned by commit: a tag can be moved.
+# Builds the enclaves' EIFs with backend/eif.sh and prints their PCR0s, and fails unless they are the ones
+# backend/enclave/pcr0s holds. It runs on a pull request that changes anything an enclave is built from, so a change
+# that moves a PCR0 says so in its own diff, and none moves one unseen: each chain's registry and every wallet name the
+# PCR0s, and a new one takes a release of the enclaves. A tag enclave-<name>-<PCR0> names the commit that builds a
+# published PCR0, and its push fails here unless this build measures that PCR0: a second machine beside the instance
+# that built the EIF the network runs, with a log anyone with the repository can read. It also runs by hand. The action
+# is pinned by commit: a tag can be moved.
 name: Enclaves
 on:
   workflow_dispatch:
@@ -12,8 +15,15 @@ on:
       - .github/workflows/enclaves.yml
       - backend/eif.sh
       - backend/nitro-cli.Dockerfile
-      - backend/attester/Dockerfile
-      - backend/merge-prover/Dockerfile
+      # what the enclaves' Dockerfile.dockerignore lets into their builds
+      - Cargo.toml
+      - zkp/Cargo.toml
+      - zkp/src/**
+      - zkp/tests/**
+      - backend/attester/proto/**
+      - backend/enclave/**
+      # names the merge setup, whose key hashes the merge prover is built with
+      - contracts/src/verifiers/generated/MergeNovaVerifier.sol
 permissions:
   contents: read
 concurrency: # a new push to a pull request cancels the run on its previous commit
@@ -29,7 +39,7 @@ jobs:
       - name: Build and measure
         run: |
           # a tag of an enclave's builds that enclave and names what it must measure; anything else builds both
-          want=
+          want= failed=
           case $GITHUB_REF_TYPE:$GITHUB_REF_NAME in
             tag:enclave-attester-*) names=attester want=$GITHUB_REF_NAME ;;
             tag:enclave-merge-prover-*) names=merge-prover want=$GITHUB_REF_NAME ;;
@@ -49,4 +59,10 @@ jobs:
             echo "$name PCR0 $pcr0" | tee -a "$GITHUB_STEP_SUMMARY"
             [ -z "$want" ] || [ "enclave-$name-$pcr0" = "$want" ] ||
               { echo "this commit does not build the PCR0 $want names" >&2; exit 1; }
+            # both are built before it fails, so that one run prints every line to commit
+            [ "$pcr0" = "$(awk -v n="$name" '$1 == n { print $2 }' backend/enclave/pcr0s)" ] || failed=1
           done
+          [ -z "$failed" ] || {
+            echo "backend/enclave/pcr0s holds other PCR0s: this commit moves them, so commit the ones above" >&2
+            exit 1
+          }

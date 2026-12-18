@@ -4,6 +4,7 @@ pragma solidity 0.8.37;
 import {stdError} from "forge-std/StdError.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
+import {AttesterRegistry} from "../src/AttesterRegistry.sol";
 import {CommitmentLedger} from "../src/CommitmentLedger.sol";
 import {Verifier} from "../src/Verifier.sol";
 import {IRootDeciderVerifier, NovaDeciderProof} from "../src/interfaces/INovaDeciderVerifier.sol";
@@ -275,6 +276,7 @@ contract CommitmentLedgerTest is ProtocolTest {
         NovaDeciderProof memory p;
         p.challenge = 77;
         p.proof[11] = 88;
+        bytes memory attestation = _rootAttestation(attesterKey, next);
         // The ledger passes i = the index delta, its own root state as z_0 and the new state as z_i.
         uint256[3] memory z0 = [uint256(0), 0, Protocol.EMPTY_ROOT];
         uint256[3] memory zi = [uint256(idx), hc, 1234];
@@ -288,13 +290,13 @@ contract CommitmentLedgerTest is ProtocolTest {
         vm.expectEmit(address(ledger));
         emit CommitmentLedger.RootProved(0, idx, 1234);
         vm.prank(alice); // anyone may prove
-        ledger.proveRootTransition(next, p);
+        ledger.proveRootTransition(next, p, attestation);
         assertTrue(ledger.provedRoots(idx, 1234));
         assertEq(ledger.provedIn(idx, 1234), 1);
         assertEq(ledger.rootState().root, 1234);
 
         vm.expectRevert(CommitmentLedger.InvalidRootState.selector); // i == 0 would skip the proof
-        ledger.proveRootTransition(next, p);
+        ledger.proveRootTransition(next, p, attestation);
 
         vm.prank(bob);
         assertTrue(token.transfer(alice, 1)); // another leaf for the next transition
@@ -302,8 +304,35 @@ contract CommitmentLedgerTest is ProtocolTest {
         vm.mockCallRevert(
             address(ledger.rootVerifier()), abi.encodeWithSelector(IRootDeciderVerifier.verifyDeciderProof.selector), ""
         );
+        next = CommitmentLedger.RootState({index: idx, hashChain: hc, root: 5678});
+        attestation = _rootAttestation(attesterKey, next);
         vm.expectRevert(CommitmentLedger.InvalidProof.selector);
-        ledger.proveRootTransition(CommitmentLedger.RootState({index: idx, hashChain: hc, root: 5678}), p);
+        ledger.proveRootTransition(next, p, attestation);
+    }
+
+    function test_rootTransitionNeedsAnAttestersSignatureOverTheSameMove() public {
+        _wrap(alice, 1 ether, bob);
+        (uint64 idx, uint256 hc) = ledger.reserveHashChain();
+        CommitmentLedger.RootState memory next = CommitmentLedger.RootState({index: idx, hashChain: hc, root: 1234});
+        NovaDeciderProof memory p; // AcceptAll takes it, as a broken root circuit would
+        (address stranger, uint256 strangerKey) = makeAddrAndKey("stranger");
+        bytes memory unregistered = _rootAttestation(strangerKey, next);
+        vm.expectRevert(abi.encodeWithSelector(AttesterRegistry.UnauthorizedAttestation.selector, stranger));
+        ledger.proveRootTransition(next, p, unregistered);
+
+        bytes memory attestation = _rootAttestation(attesterKey, next);
+        next.root = 4321; // the attester signed 1234
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
+        ledger.proveRootTransition(next, p, attestation);
+        next.root = 1234;
+        ledger.proveRootTransition(next, p, attestation);
+
+        // The signature names the state it moves from, so it proves nothing from the state it left.
+        vm.prank(bob);
+        assertTrue(token.transfer(alice, 1));
+        (next.index, next.hashChain) = ledger.reserveHashChain();
+        vm.expectPartialRevert(AttesterRegistry.UnauthorizedAttestation.selector);
+        ledger.proveRootTransition(next, p, attestation);
     }
 
     function test_proveRootTransitionRejectsStatesOutsideTheirRanges() public {
@@ -317,7 +346,7 @@ contract CommitmentLedgerTest is ProtocolTest {
         ];
         for (uint256 i; i < bad.length; ++i) {
             vm.expectRevert(CommitmentLedger.InvalidRootState.selector);
-            ledger.proveRootTransition(bad[i], p);
+            ledger.proveRootTransition(bad[i], p, "");
         }
     }
 
@@ -328,13 +357,13 @@ contract CommitmentLedgerTest is ProtocolTest {
         NovaDeciderProof memory p;
 
         vm.expectRevert(abi.encodeWithSelector(CommitmentLedger.CheckpointMismatch.selector, 1));
-        ledger.proveRootTransition(CommitmentLedger.RootState({index: 1, hashChain: head, root: 1}), p); // no checkpoint
+        ledger.proveRootTransition(CommitmentLedger.RootState({index: 1, hashChain: head, root: 1}), p, ""); // no checkpoint
         vm.expectRevert(abi.encodeWithSelector(CommitmentLedger.CheckpointMismatch.selector, 2));
-        ledger.proveRootTransition(CommitmentLedger.RootState({index: 2, hashChain: head ^ 1, root: 1}), p);
+        ledger.proveRootTransition(CommitmentLedger.RootState({index: 2, hashChain: head ^ 1, root: 1}), p, "");
         vm.expectRevert(abi.encodeWithSelector(CommitmentLedger.CheckpointMismatch.selector, 3));
-        ledger.proveRootTransition(CommitmentLedger.RootState({index: 3, hashChain: head, root: 1}), p);
+        ledger.proveRootTransition(CommitmentLedger.RootState({index: 3, hashChain: head, root: 1}), p, "");
 
-        ledger.proveRootTransition(CommitmentLedger.RootState({index: 2, hashChain: head, root: 1}), p); // live head
+        _prove(CommitmentLedger.RootState({index: 2, hashChain: head, root: 1})); // live head
         assertEq(ledger.rootState().index, 2);
     }
 
@@ -398,7 +427,7 @@ contract CommitmentLedgerTest is ProtocolTest {
         (uint64 idx, uint256 hc) = ledger.reserveHashChain(); // still open, for rage exits
         NovaDeciderProof memory p;
         vm.expectRevert(CommitmentLedger.InEmergency.selector);
-        ledger.proveRootTransition(CommitmentLedger.RootState({index: idx, hashChain: hc, root: 333}), p);
+        ledger.proveRootTransition(CommitmentLedger.RootState({index: idx, hashChain: hc, root: 333}), p, "");
 
         verifier.rageExit(_rageExit(end, 0, deposit)); // needs no root
         assertEq(token.balanceOf(alice), 1 ether);
@@ -433,8 +462,7 @@ contract CommitmentLedgerTest is ProtocolTest {
         // Nothing was committed since, so the forged root's index is proved again, honestly this time.
         (uint64 idx, uint256 hc) = ledger.reserveHashChain();
         assertEq(idx, forged);
-        NovaDeciderProof memory p;
-        ledger.proveRootTransition(CommitmentLedger.RootState({index: idx, hashChain: hc, root: 333}), p);
+        _prove(CommitmentLedger.RootState({index: idx, hashChain: hc, root: 333}));
         assertTrue(ledger.provedRoots(forged, 333));
         assertFalse(ledger.provedRoots(forged, 222));
         verifier.transact(_spendAt(forged, 333, 10));
@@ -501,10 +529,7 @@ contract CommitmentLedgerTest is ProtocolTest {
         vm.prank(address(verifier));
         uint64 noteIndex = token.commitNote(7);
         uint256 headChain = ledger.hashChain();
-        NovaDeciderProof memory p;
-        ledger.proveRootTransition(
-            CommitmentLedger.RootState({index: noteIndex + 1, hashChain: headChain, root: 777}), p
-        );
+        _prove(CommitmentLedger.RootState({index: noteIndex + 1, hashChain: headChain, root: 777}));
         vm.prank(address(verifier));
         token.commitNote(8);
         ledger.enterEmergency(noteIndex + 1);

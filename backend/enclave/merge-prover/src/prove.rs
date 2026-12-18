@@ -8,8 +8,8 @@ use std::io::{self, BufReader, Read};
 use std::sync::OnceLock;
 use zerc20_attester_proto::Merge;
 use zerc20_attester_proto::check::{self, MergeWitness};
-use zerc20_common::fields::{fr, u256};
 use zerc20_zkp::ark_bn254::Fr;
+use zerc20_zkp::ark_ff::{BigInteger, PrimeField};
 use zerc20_zkp::ark_std::rand::thread_rng;
 use zerc20_zkp::artifacts::{read_decider_prover_key_trusted, read_decider_verifier_key_trusted};
 use zerc20_zkp::evm::{DECIDER_PROOF_BYTES, merge_proof_calldata};
@@ -19,6 +19,15 @@ use zerc20_zkp::primitives::nullifier_chain;
 use zerc20_zkp::sonobe_ivc::IVCProofCompressor;
 
 pub type Error = String;
+
+// The nodes' conversions, here so that the enclave is built from nothing of theirs.
+fn fr(v: U256) -> Fr {
+    Fr::from_be_bytes_mod_order(&v.to_be_bytes::<32>())
+}
+
+fn u256(f: Fr) -> U256 {
+    U256::from_be_slice(&f.into_bigint().to_bytes_be())
+}
 
 pub struct Prover {
     keys: OnceLock<(DeciderProverKey<MergeState>, DeciderVerifierKey<MergeState>)>,

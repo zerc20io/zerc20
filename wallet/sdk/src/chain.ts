@@ -30,7 +30,7 @@ export const verifierAbi = parseAbi([
   'function withdrawFee(uint32 tokenId, uint256 amount) view returns (uint256)',
   'struct Groth16Proof { uint256[2] pA; uint256[2][2] pB; uint256[2] pC; }',
   'struct TransactSignals { uint256 tokenId; uint256 chainId; uint256 commitmentRoot; uint256 aspRoot; uint256 nullifier0; uint256 nullifier1; uint256 withdrawRecipient; uint256 withdrawAmount; uint256 withdrawIntent; uint256 noteHash1; uint256 noteHash2; }',
-  'struct RageExitRequest { uint64 checkpointIndex; uint256 prevHashChain; uint256[4][] commitments; uint256 nullifier; Groth16Proof proof; }',
+  'struct RageExitRequest { uint64 checkpointIndex; uint256 prevHashChain; uint256[4][] commitments; uint256 nullifier; Groth16Proof proof; bytes attestation; }',
   'function rageExit(RageExitRequest request)',
 ]);
 

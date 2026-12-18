@@ -550,10 +550,14 @@ theorem exec_grows {a : Action} (hs : exec h E A a s = some s') :
     simp only [exec, CommitmentLedger.checkpointBefore, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
     obtain ⟨-, -, -, rfl⟩ := hs; exact List.prefix_refl _
-  | proveRoot new ws =>
+  | proveRoot new att ws =>
     simp only [exec, CommitmentLedger.proveRootTransition, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
-    obtain ⟨-, -, -, -, -, -, -, rfl⟩ := hs; exact List.prefix_refl _
+    obtain ⟨-, -, -, -, -, -, -, -, rfl⟩ := hs; exact List.prefix_refl _
+  | register a image =>
+    simp only [exec, AttesterRegistry.register, bind, Option.bind_eq_some_iff, guard_eq_some_unit,
+      exists_const, Option.pure_def, Option.some.injEq] at hs
+    obtain ⟨-, rfl⟩ := hs; exact List.prefix_refl _
   | transact req w =>
     obtain ⟨-, -, s4, hp, rfl⟩ := transact_spec hs
     have := paid_grows hp

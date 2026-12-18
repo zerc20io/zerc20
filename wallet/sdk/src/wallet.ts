@@ -1101,11 +1101,12 @@ export class Wallet {
     });
   }
 
-  /** Refunds deposit `id` to its sender without the ASP, the attester or a proved root: for a deposit the ASP
-   * rejected, or when those services stop. The account's wallet sends the transactions and pays their gas, or with
-   * `from` another wallet of the user's does, as `deposit({ from })` pays. One through a deposit address of this
-   * wallet's (`CoinInfo.via`) goes to `to`, by default `from`'s account, else this account; any other goes back to its
-   * sender, and one through a point of sale's deposit address to the refund address its payer named. */
+  /** Refunds deposit `id` to its sender without the ASP or a proved root, on its proof and the signature of one
+   * registered attester: for a deposit the ASP rejected, or when those services stop. The account's wallet sends the
+   * transactions and pays their gas, or with `from` another wallet of the user's does, as `deposit({ from })` pays.
+   * One through a deposit address of this wallet's (`CoinInfo.via`) goes to `to`, by default `from`'s account, else
+   * this account; any other goes back to its sender, and one through a point of sale's deposit address to the refund
+   * address its payer named. */
   rageExit(id: string, opts: { from?: WalletClient; to?: Address } = {}): Promise<Hex[]> {
     const route = this.#route(opts);
     return this.#seeded(async () => {

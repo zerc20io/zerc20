@@ -16,8 +16,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tracing::error;
 use zerc20_common::contracts::IAccessManager::{OperationScheduled, RoleGranted};
+use zerc20_common::contracts::IAttesterRegistry::{ImageAllowed, ImageRevoked};
 use zerc20_common::contracts::IUpgradeable::Upgraded;
-use zerc20_common::contracts::{IFactory, ILedger, IVerifier};
+use zerc20_common::contracts::{IAttesterRegistry, IFactory, ILedger, IVerifier};
 use zerc20_common::{Chain, Indexer, chains, each_chain, pairs};
 
 /// So that one read that hangs does not hold back every other check.
@@ -35,6 +36,9 @@ struct Watch {
     ledger: Address,
     indexer: Indexer,
     asp: Indexer,
+    /// The attester the wallets and the root-prover of this deployment ask.
+    attester: Indexer,
+    registry: Address,
     /// Whether this chain reports Chainalysis for the network. One key serves every chain, so one alert covers them
     /// all: the first chain's.
     chainalysis: bool,
@@ -155,6 +159,18 @@ impl Watch {
             )),
         }
 
+        match read(self.attester_key()).await {
+            Ok((key, true)) => summary.push(format!("attester {key}")),
+            Ok((key, false)) => alerts.push(checks::unregistered(key)),
+            Err(e) => alerts.push(Alert::critical(
+                "attester",
+                format!(
+                    "cannot tell whether the attester at {} is registered: {e:#}",
+                    self.attester.base()
+                ),
+            )),
+        }
+
         for (name, account) in &self.accounts {
             match read(async { Ok(self.provider.get_balance(*account).await?) }).await {
                 Ok(b) => alerts.extend(checks::low(name, *account, b, self.min_balance)),
@@ -165,6 +181,18 @@ impl Watch {
             }
         }
         (alerts, summary.join(", "))
+    }
+
+    /// The key the attester's enclave signs with, and whether the chain's registry holds it. An enclave makes its key
+    /// at each start, so a restart leaves it unregistered until its new attestation document is sent in.
+    async fn attester_key(&self) -> Result<(Address, bool)> {
+        let info: Value = serde_json::from_slice(&self.attester.get("/attestation").await?)?;
+        let key: Address = info["address"].as_str().context("address")?.parse()?;
+        let registered = IAttesterRegistry::new(self.registry, &self.provider)
+            .isAttester(key)
+            .call()
+            .await?;
+        Ok((key, registered))
     }
 
     /// The ASP's decided count and latest recorded root, the root the Verifier accepts now, and how long the ASP has
@@ -190,10 +218,11 @@ impl Watch {
 }
 
 /// The AccessManager's and its contracts' governance events, each reported once: a call scheduled is what the admin's
-/// delay gives people the time to look at, and a role granted or an upgrade is what changes who can do what. Logs are
-/// read up to the final block, so that a reorg cannot add one behind the cursor. The cursor is saved, by deployment
-/// (the chain id and the ledger, whose address is the same on every chain), once Slack has taken what was read: a
-/// restart reads again from there, and at worst reports an event twice.
+/// delay gives people the time to look at, and a role granted, an upgrade or an attester image allowed or revoked is
+/// what changes who can do what. Logs are
+/// read up to the final block, so that a reorg cannot add one behind the cursor. The cursor is saved, by the chain id
+/// and the contract it is named after, once Slack has taken what was read: a restart reads again from there, and at
+/// worst reports an event twice.
 struct Governance {
     provider: DynProvider,
     names: Vec<(&'static str, Address)>,
@@ -208,7 +237,10 @@ struct Governance {
 }
 
 impl Governance {
-    async fn new(c: &Chain, watch: &Watch) -> Result<Self> {
+    /// A deployment's two readers. The registry has a cursor of its own, since it may join a deployment after the
+    /// rest: the deployment's cursor is then past the registry's first blocks, where the images it allows from its
+    /// start are.
+    async fn new(c: &Chain, watch: &Watch) -> Result<[Self; 2]> {
         let p = &watch.provider;
         let v = IVerifier::new(watch.verifier, p);
         let (manager, factory) =
@@ -223,36 +255,51 @@ impl Governance {
         let chain_id = read(async { Ok(p.get_chain_id().await?) })
             .await
             .context("the chain id")?;
-        let file = PathBuf::from(c.env("DATA_DIR")?)
-            .join(format!("governance-{chain_id}-{:#x}", watch.ledger));
-        let next = match std::fs::read_to_string(&file) {
-            Ok(s) => s
-                .trim()
-                .parse()
-                .with_context(|| file.display().to_string())?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => c.env("START_BLOCK")?.parse()?,
-            Err(e) => return Err(e).with_context(|| file.display().to_string()),
+        let start: u64 = c.env("START_BLOCK")?.parse()?;
+        let reader = |of: Address, start: u64, names: Vec<(&'static str, Address)>| {
+            let file =
+                PathBuf::from(c.env("DATA_DIR")?).join(format!("governance-{chain_id}-{of:#x}"));
+            let next = match std::fs::read_to_string(&file) {
+                Ok(s) => s
+                    .trim()
+                    .parse()
+                    .with_context(|| file.display().to_string())?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => start,
+                Err(e) => return Err(e).with_context(|| file.display().to_string()),
+            };
+            Ok(Self {
+                provider: p.clone(),
+                names,
+                file,
+                next,
+                saved: next,
+                range: c.env_u64("LOG_BLOCKS", 1000),
+                reorg_depth: c.env_u64("REORG_DEPTH", 64),
+            })
         };
-        Ok(Self {
-            provider: p.clone(),
-            names: vec![
-                ("the AccessManager", manager),
-                ("the Verifier", watch.verifier),
-                ("the ledger", watch.ledger),
-                ("the factory", factory),
-                ("the Blocklist", blocklist),
-                ("the tokens' beacon", beacon),
-                (
-                    "the deposit address factory",
-                    c.env("DEPOSIT_ADDRESS_FACTORY")?.parse()?,
-                ),
-            ],
-            file,
-            next,
-            saved: next,
-            range: c.env_u64("LOG_BLOCKS", 1000),
-            reorg_depth: c.env_u64("REORG_DEPTH", 64),
-        })
+        Ok([
+            reader(
+                watch.ledger,
+                start,
+                vec![
+                    ("the AccessManager", manager),
+                    ("the Verifier", watch.verifier),
+                    ("the ledger", watch.ledger),
+                    ("the factory", factory),
+                    ("the Blocklist", blocklist),
+                    ("the tokens' beacon", beacon),
+                    (
+                        "the deposit address factory",
+                        c.env("DEPOSIT_ADDRESS_FACTORY")?.parse()?,
+                    ),
+                ],
+            )?,
+            reader(
+                watch.registry,
+                c.env_u64("REGISTRY_START_BLOCK", start),
+                vec![("the attester registry", watch.registry)],
+            )?,
+        ])
     }
 
     /// The events since the last call, up to the final block, and what stopped the reading short.
@@ -283,6 +330,8 @@ impl Governance {
                     OperationScheduled::SIGNATURE_HASH,
                     RoleGranted::SIGNATURE_HASH,
                     Upgraded::SIGNATURE_HASH,
+                    ImageAllowed::SIGNATURE_HASH,
+                    ImageRevoked::SIGNATURE_HASH,
                 ])
                 .from_block(self.next)
                 .to_block(to);
@@ -345,9 +394,11 @@ async fn watch(c: &Chain) -> Result<(String, Watch)> {
         .connect_http(c.env("RPC_URL")?.parse()?)
         .erased();
     let verifier: Address = c.env("VERIFIER")?.parse()?;
-    let ledger = read(async { Ok(IVerifier::new(verifier, &provider).ledger().call().await?) })
-        .await
-        .context("Verifier.ledger")?;
+    let v = IVerifier::new(verifier, &provider);
+    let (ledger, registry) =
+        read(async { Ok((v.ledger().call().await?, v.registry().call().await?)) })
+            .await
+            .context("Verifier.ledger and registry")?;
     // `name=0x…,…`: the accounts whose gas the nodes spend
     let accounts: Vec<(String, Address)> =
         pairs(&c.var("WATCH_ADDRESSES").unwrap_or_default()).context("WATCH_ADDRESSES")?;
@@ -364,6 +415,8 @@ async fn watch(c: &Chain) -> Result<(String, Watch)> {
         ledger,
         indexer: Indexer::new(&c.env("INDEXER_URL")?)?,
         asp: Indexer::new(&c.env("ASP_URL")?)?,
+        attester: Indexer::new(&c.env("ATTESTER_URL")?)?,
+        registry,
         chainalysis: chains().first() == Some(c),
         accounts,
         min_balance,
@@ -387,16 +440,20 @@ async fn run(c: Chain) -> Result<()> {
     loop {
         let now = Instant::now();
         let (mut alerts, mut summary) = watch.round(now).await;
-        let (events, read) = governance.events().await;
-        if let Err(e) = read {
-            alerts.push(Alert::warning(
-                "governance",
-                format!("cannot read the governance events: {e:#}"),
-            ));
+        let mut events = vec![];
+        for g in &mut governance {
+            let (read, result) = g.events().await;
+            events.extend(read);
+            if let Err(e) = result {
+                alerts.push(Alert::warning(
+                    "governance",
+                    format!("cannot read the governance events: {e:#}"),
+                ));
+            }
         }
         summary.push_str(&format!(
             ", governance events read below block {}",
-            governance.next
+            governance.iter().map(|g| g.next).min().unwrap_or_default()
         ));
         let mut messages = notifier.round(&alerts, now);
         messages.extend(events.iter().map(|e| notifier.once(e)));
@@ -413,14 +470,16 @@ async fn run(c: Chain) -> Result<()> {
             ));
             beat = Some(now);
         }
-        if slack.send(messages).await
-            && let Err(e) = governance.save()
-        {
-            // the cursor is behind, so a restart reports what was read again rather than skipping it
-            error!(
-                "cannot save the governance cursor to {}: {e:#}",
-                governance.file.display()
-            );
+        if slack.send(messages).await {
+            for g in &mut governance {
+                if let Err(e) = g.save() {
+                    // the cursor is behind, so a restart reports what was read again rather than skipping it
+                    error!(
+                        "cannot save the governance cursor to {}: {e:#}",
+                        g.file.display()
+                    );
+                }
+            }
         }
         tokio::time::sleep(every).await;
     }

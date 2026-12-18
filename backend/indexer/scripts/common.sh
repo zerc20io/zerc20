@@ -50,9 +50,10 @@ start_anvil() {
     sleep 0.2
   done
   rpc eth_blockNumber '[]' >/dev/null 2>&1 || fail "anvil did not start"
-  # the fixture deploys through the CREATE3 factory
-  (cd contracts && forge script script/Deploy.s.sol --sig "bootstrapAnvil()" --rpc-url "$ANVIL") >"$LOGS/forge.log" 2>&1 ||
-    fail "forge script bootstrapAnvil(): $(tail -5 "$LOGS/forge.log")"
+  # the fixture deploys through the CREATE3 factory, and the attestation validator from its own profile's build
+  (cd contracts && FOUNDRY_PROFILE=nitro forge build &&
+    forge script script/Deploy.s.sol --sig "bootstrapAnvil()" --rpc-url "$ANVIL") >"$LOGS/forge.log" 2>&1 ||
+    fail "forge build of the nitro profile, or forge script bootstrapAnvil(): $(tail -5 "$LOGS/forge.log")"
 }
 head_block() { echo $(($(rpc eth_blockNumber '[]'))); }
 mine() { rpc anvil_mine "[\"$(printf 0x%x "$1")\"]" >/dev/null || true; } # returns null

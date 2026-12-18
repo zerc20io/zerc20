@@ -1,0 +1,30 @@
+[package]
+name = "zerc20-attester-enclave"
+version = "0.1.0"
+edition = "2024"
+license = "BUSL-1.1"
+
+[lints]
+workspace = true
+
+[features]
+# The Nitro Enclave's binary. A feature keeps the NSM driver out of every other build.
+nitro = ["zerc20-enclave/nitro"]
+
+[[bin]]
+name = "attester-enclave"
+path = "src/main.rs"
+required-features = ["nitro"]
+
+[dependencies]
+alloy = { version = "=2.5.0", default-features = false, features = ["std", "signer-local", "sol-types"] }
+anyhow = "=1.0.104"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+zerc20-attester-proto = { path = "../../attester/proto" }
+zerc20-enclave = { path = ".." }
+# named for its default features, which the protocol crate, as wallets build it too, takes it without
+zerc20-zkp = { path = "../../../zkp" }
+
+[dev-dependencies]
+zerc20-attester-proto = { path = "../../attester/proto", features = ["fixtures"] }

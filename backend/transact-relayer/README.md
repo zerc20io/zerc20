@@ -24,6 +24,21 @@ public, and one that scaled with the transfer would reveal its amount. One that 
 would single out who paid it. A token with no fee is not relayed, since it would cost the relayer gas
 for nothing.
 
+**It screens whom a withdrawal pays, last of all.** The relayer answers for what it sends, so the screening is its
+own, with Chainalysis. A withdrawal another account sends to the chain meets the protocol's `Blocklist` alone, which
+every transfer checks.
+
+- `Low` and `Medium` pass; `High` and `Severe` get 400 `RecipientRefused`. A private transfer has no recipient, a
+  merge pays only the relayer, and the relayer's own `FEE_RECIPIENT` is not screened.
+- Any other answer, a 429 or a timeout gets 503, and the client retries.
+- Once Chainalysis has been down for `FALLBACK_SECS` (5 minutes), a screening it fails is decided by the `Blocklist`
+  alone, at once. An outage holds withdrawals back only that long. Down is what a probe finds, asking about a fixed
+  address every 30 s: a client chooses when its own screenings fail, so those never count.
+- Screenings take turns, so that no client uses up the key the ASP shares: at most 10 a second, every chain together,
+  of the 40 Chainalysis allows, each waiting up to 2 s for its turn before 429. A note gets 3 at once, then one per
+  5 minutes, whatever the recipients, and every nullifier of the request counts.
+- Only a request that pays its fee and passes estimation takes a turn, so junk never reaches Chainalysis.
+
 **It relays the tokens `TOKENS` lists, each found by its underlying.** The settings name a token, not its id, which
 each chain's factory gives in the order the tokens are made. A token made after the relayer starts is relayed within a
 minute, so its settings can go out before it is made.
@@ -118,24 +133,29 @@ Otherwise both return:
 | status | meaning                                                                                                                          |
 | ------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | 400    | the request does not pay the fee, takes more gas than it pays for, unwraps notes whose unwrap reverted, or reverts at estimation |
+| 400    | with a body that starts `RecipientRefused`: the withdrawal's recipient fails screening                                           |
 | 409    | a request with one of these nullifiers is being relayed                                                                          |
+| 429    | the request's notes, or the relayer as a whole, have used up their screenings for now: retry later                               |
+| 503    | screening failed with Chainalysis down for less than `FALLBACK_SECS`: retry                                                      |
 | 502    | RPC failure, or the transaction reverted on chain                                                                                |
 | 504    | no receipt within 120 s; the message has the transaction hash                                                                    |
 
 ## Run
 
-| env                                |                                                                                                                        |
-| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `RPC_URL`, `VERIFIER`              |                                                                                                                        |
-| `PRIVATE_KEY`                      | pays the gas; used by nothing else                                                                                     |
-| `FEE_RECIPIENT`                    | where fees paid as withdrawals, and merges' fees, go; default the relayer's key                                        |
-| `FEE_PUBLIC_KEY`                   | the public key of the wallet that owns the fee notes, as `/fee` publishes it                                           |
-| `TOKENS`                           | `name=underlying,...`: the tokens relayed, the native asset's as `0xEeee…EEeE`, under the names the settings below use |
-| `FEES`                             | `name=amount,...` in the token's base units: the fees until the gas price is read, and of tokens it does not price     |
-| `FEE_GAS`                          | the gas a relay is priced at, and with the margin the most a transact may take; unset, no fee follows the gas price    |
-| `NATIVE_USD_FEED`, `PRICE_FEEDS`   | Chainlink's native asset / USD feed, and `name=feed,...` of token / USD feeds                                          |
-| `FEE_MARGIN_PCT`, `FEE_GRACE_SECS` | default 150, 3600                                                                                                      |
-| `LISTEN`, `FEE_NOTES`              | default `127.0.0.1:8080`, `fee-notes.jsonl`                                                                            |
+| env                                         |                                                                                                                                                       |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RPC_URL`, `VERIFIER`                       |                                                                                                                                                       |
+| `PRIVATE_KEY`                               | pays the gas; used by nothing else                                                                                                                    |
+| `FEE_RECIPIENT`                             | where fees paid as withdrawals, and merges' fees, go; default the relayer's key                                                                       |
+| `FEE_PUBLIC_KEY`                            | the public key of the wallet that owns the fee notes, as `/fee` publishes it                                                                          |
+| `TOKENS`                                    | `name=underlying,...`: the tokens relayed, the native asset's as `0xEeee…EEeE`, under the names the settings below use                                |
+| `FEES`                                      | `name=amount,...` in the token's base units: the fees until the gas price is read, and of tokens it does not price                                    |
+| `FEE_GAS`                                   | the gas a relay is priced at, and with the margin the most a transact may take; unset, no fee follows the gas price                                   |
+| `NATIVE_USD_FEED`, `PRICE_FEEDS`            | Chainlink's native asset / USD feed, and `name=feed,...` of token / USD feeds                                                                         |
+| `FEE_MARGIN_PCT`, `FEE_GRACE_SECS`          | default 150, 3600                                                                                                                                     |
+| `CHAINALYSIS_API_KEY` or `DEV_PASS_ALL=1`   | exactly one. `DEV_PASS_ALL` passes every recipient, for development. The API takes no chain: on a testnet it screens an address by its mainnet record |
+| `CHAINALYSIS_API_BASE_URL`, `FALLBACK_SECS` | default `https://api.chainalysis.com`, 300                                                                                                            |
+| `LISTEN`, `FEE_NOTES`                       | default `127.0.0.1:8080`, `fee-notes.jsonl`                                                                                                           |
 
 Back up `FEE_NOTES`. A fee note whose opening is lost is lost with it. Put TLS, CORS and rate
 limits in a proxy in front.

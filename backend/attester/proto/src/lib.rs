@@ -43,6 +43,26 @@ sol! {
         uint256 fee;
         uint256 feeRecipient;
     }
+
+    /// The public signals of a rage exit's proof, as `Verifier.rageExit` checks an attestation against them.
+    #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    struct RageExit {
+        uint256 nullifier;
+        uint256 chainId;
+        uint256 commitmentIndex;
+        uint256 burnAddress;
+    }
+
+    /// The root state `CommitmentLedger.proveRootTransition` moves from and the one it moves to.
+    #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    struct RootTransition {
+        uint64 oldIndex;
+        uint256 oldHashChain;
+        uint256 oldRoot;
+        uint64 newIndex;
+        uint256 newHashChain;
+        uint256 newRoot;
+    }
 }
 
 /// HPKE `info` of a witness sealed to the attester's enclave: what is sealed for something else does not open there.

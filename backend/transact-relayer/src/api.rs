@@ -1,7 +1,8 @@
-//! `GET /fee` publishes what to pay; `POST /transact` and `POST /merge` check that a request pays it, then submit it.
+//! `GET /fee` publishes what to pay; `POST /transact` and `POST /merge` check that a request pays it, and that who it
+//! withdraws to passes screening, then submit it.
 use crate::fee::{self, FeeNote};
-use crate::{App, FeeNoteLine};
-use alloy::primitives::U256;
+use crate::{App, FeeNoteLine, screen};
+use alloy::primitives::{Address, B256, U256};
 use axum::Router;
 use axum::extract::{Json, State};
 use axum::http::StatusCode;
@@ -188,6 +189,10 @@ async fn transact(
     let nullifiers = [s.nullifier0, s.nullifier1];
     // the only nonzero intent the verifier takes
     let unwrap = !s.withdrawIntent.is_zero();
+    // whom a withdrawal pays, unless that is the relayer itself, as its fee
+    let recipient = (!s.withdrawAmount.is_zero()
+        && s.withdrawRecipient != U256::from_be_slice(app.fee_recipient.as_slice()))
+    .then_some(s.withdrawRecipient);
     if unwrap {
         app.reverted_unwraps.check(&nullifiers)?;
     }
@@ -228,6 +233,11 @@ async fn transact(
         return Err(bad(format!(
             "takes {gas} gas, more than the fee pays for ({max})"
         )));
+    }
+    // Last of the checks, so that only a request the chain would take uses the screening's quota. The estimate passed,
+    // so the recipient is an address.
+    if let Some(to) = recipient {
+        screen::recipient(&app, Address::from_word(B256::from(to)), &nullifiers).await?;
     }
     // a fee note that reaches the chain always has its opening on disk
     if let Some(l) = &line {
@@ -281,8 +291,9 @@ struct MergeReq {
     request: MergeRequest,
 }
 
-/// A merge pays the relayer with its `fee`, minted publicly to `feeRecipient`: no note to record. Its gas is not capped:
-/// it calls no address a request names, so its gas follows its inputs alone.
+/// A merge pays the relayer with its `fee`, minted publicly to `feeRecipient`: no note to record, and no recipient to
+/// screen but the relayer's own. Its gas is not capped: it calls no address a request names, so its gas follows its
+/// inputs alone.
 async fn merge(
     State(app): State<Arc<App>>,
     Json(req): Json<MergeReq>,

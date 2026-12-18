@@ -86,6 +86,7 @@ sol! {
         event RageExited(address indexed caller, uint32 indexed tokenId, address recipient, uint256 amount, uint256 nullifier);
 
         function owner() external view returns (address);
+        function registry() external view returns (address);
         function ledger() external view returns (address);
         function factory() external view returns (address);
         function aspPublisher() external view returns (address);
@@ -109,11 +110,20 @@ sol! {
         function hashChain() external view returns (uint256);
         function rootState() external view returns (RootState memory);
         function reserveHashChain() external returns (uint64 index, uint256 checkpoint);
-        function proveRootTransition(RootState calldata newState, NovaDeciderProof calldata proof) external;
+        function proveRootTransition(RootState calldata newState, NovaDeciderProof calldata proof, bytes calldata attestation) external;
         function bound() external view returns (uint64);
         function enterEmergency(uint64 bound) external;
         function provedRoots(uint64 index, uint256 root) external view returns (bool);
         function provedIn(uint64 index, uint256 root) external view returns (uint32);
+    }
+
+    #[sol(rpc)]
+    interface IAttesterRegistry {
+        event ImageAllowed(bytes32 indexed image, bytes pcr0);
+        event ImageRevoked(bytes32 indexed image);
+        event AttesterRegistered(address indexed attester, bytes32 indexed image);
+
+        function isAttester(address attester) external view returns (bool);
     }
 
     #[sol(rpc)]

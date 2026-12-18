@@ -1,5 +1,6 @@
 // A forged root end to end, against the stack scripts/e2e.sh starts with SPEED=fast, whose ledger takes any root as a
-// soundness bug in the root circuit would. Someone proves a root the indexer does not derive; the root-prover puts the
+// soundness bug in the root circuit would, signed here by the stack's attester key as an attester that signs anything
+// would. Someone proves a root the indexer does not derive; the root-prover puts the
 // ledger in an emergency by itself; the wallet keeps spending what the last honest root covers and rage-exits what
 // came after; the watcher reports it; and a recovery through Admin brings the roots back.
 
@@ -41,6 +42,8 @@ const deployer = createWalletClient({
   chain: anvil,
   transport: http(),
 });
+// anvil account 3, the stack's attester: a development key, where a deployment's lives only in an enclave
+const attester = privateKeyToAccount('0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6');
 const watcherLog = () => readFileSync(join(dirname(path), 'watcher.log'), 'utf8');
 const ETH = 10n ** 18n;
 const FEE = ETH / 1000n; // the relayer's, set in scripts/dev-stack.sh
@@ -49,7 +52,9 @@ const NO_BOUND = 2n ** 64n - 1n;
 const ledgerAbi = parseAbi([
   'struct RootState { uint64 index; uint256 hashChain; uint256 root; }',
   'struct NovaDeciderProof { uint256 challenge; uint256[2] runningCmE; uint256[2] cmT; uint256[2] runningCmW; uint256[2] incomingCmW; uint256[12] proof; }',
-  'function proveRootTransition(RootState newState, NovaDeciderProof proof)',
+  'function proveRootTransition(RootState newState, NovaDeciderProof proof, bytes attestation)',
+  'function rootState() view returns (RootState)',
+  'function registry() view returns (address)',
   'function nextIndex() view returns (uint64)',
   'function hashChain() view returns (uint256)',
   'function bound() view returns (uint64)',
@@ -121,6 +126,7 @@ async function until(
  */
 async function forgeRoot(zeth: Address): Promise<{ index: bigint; root: bigint }> {
   const ledger = await ledgerAddress();
+  const registry = await publicClient.readContract({ address: ledger, abi: ledgerAbi, functionName: 'registry' });
   const mined = async (hash: Hex) => {
     await testClient.mine({ blocks: 1 });
     return publicClient.waitForTransactionReceipt({ hash });
@@ -137,16 +143,39 @@ async function forgeRoot(zeth: Address): Promise<{ index: bigint; root: bigint }
           value: 1n,
         }),
       );
-      const [index, hashChain] = await Promise.all([
+      const [index, hashChain, old] = await Promise.all([
         publicClient.readContract({ address: ledger, abi: ledgerAbi, functionName: 'nextIndex' }),
         publicClient.readContract({ address: ledger, abi: ledgerAbi, functionName: 'hashChain' }),
+        publicClient.readContract({ address: ledger, abi: ledgerAbi, functionName: 'rootState' }),
       ]);
+      const attestation = await attester.signTypedData({
+        domain: { name: 'zERC20 Attester', version: '1', chainId: anvil.id, verifyingContract: registry },
+        types: {
+          RootTransition: [
+            { name: 'oldIndex', type: 'uint64' },
+            { name: 'oldHashChain', type: 'uint256' },
+            { name: 'oldRoot', type: 'uint256' },
+            { name: 'newIndex', type: 'uint64' },
+            { name: 'newHashChain', type: 'uint256' },
+            { name: 'newRoot', type: 'uint256' },
+          ],
+        },
+        primaryType: 'RootTransition',
+        message: {
+          oldIndex: old.index,
+          oldHashChain: old.hashChain,
+          oldRoot: old.root,
+          newIndex: index,
+          newHashChain: hashChain,
+          newRoot: root,
+        },
+      });
       try {
         const hash = await deployer.writeContract({
           address: ledger,
           abi: ledgerAbi,
           functionName: 'proveRootTransition',
-          args: [{ index: BigInt(index), hashChain, root }, noProof],
+          args: [{ index: BigInt(index), hashChain, root }, noProof, attestation],
         });
         if ((await mined(hash)).status === 'success') return { index: BigInt(index), root };
       } catch {

@@ -9,13 +9,16 @@ ARG MERGE_PK_SHA256
 ARG MERGE_VK_SHA256
 WORKDIR /src
 # not rust-toolchain.toml: the image's toolchain is the same, and the file's wasm target is for storage/
-COPY Cargo.toml Cargo.lock ./
+# The build sees only what Dockerfile.dockerignore lets in. The root manifest is there for the lints zkp and the
+# protocol crate take from it, and the lockfile is the enclaves' own.
+COPY Cargo.toml ./
 COPY zkp zkp
 COPY backend backend
+WORKDIR /src/backend/enclave
 RUN test -n "$MERGE_PK_SHA256" && test -n "$MERGE_VK_SHA256" \
-  && cargo build --release --locked -p zerc20-merge-prover --features enclave --bin enclave \
-  && touch -d @0 target/release/enclave
+  && cargo build --release --locked -p zerc20-merge-prover-enclave --features nitro \
+  && touch -d @0 target/release/merge-prover-enclave
 
 FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
-COPY --from=build /src/target/release/enclave /enclave
+COPY --from=build /src/backend/enclave/target/release/merge-prover-enclave /enclave
 CMD ["/enclave"]

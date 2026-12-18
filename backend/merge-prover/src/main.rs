@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 use zerc20_attester_proto::Merge;
+use zerc20_common::enclave::Target;
 use zerc20_common::{env_u64, init_logging};
-use zerc20_enclave::Target;
-use zerc20_merge_prover::{Enclave, PORT, Request};
+use zerc20_merge_prover_enclave::{Enclave, PORT, Request};
 
 /// How long the enclave may take over a request, but for proving.
 const TIMEOUT: Duration = Duration::from_secs(60);

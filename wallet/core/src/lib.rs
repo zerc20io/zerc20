@@ -9,7 +9,7 @@ use alloy_primitives::{U256, keccak256};
 use serde::Serialize;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
-use zerc20_attester_proto::{Merge, Transact, check, nitro};
+use zerc20_attester_proto::{Merge, RageExit, Transact, check, nitro};
 use zerc20_zkp::ark_bn254::Fr;
 use zerc20_zkp::ark_ff::{BigInt, PrimeField, Zero};
 use zerc20_zkp::primitives::Keys;
@@ -466,7 +466,7 @@ fn put_keys(w: &mut Value, private: &str, auth: &str, nullifying: &str) -> Res<O
     Ok(keys)
 }
 
-/// The statement a JoinSplit witness proves and the attester's witness for it.
+/// The statement a wallet's witness proves and the attester's witness for it.
 #[derive(Serialize)]
 pub struct Signed<S, W> {
     pub statement: S,
@@ -570,6 +570,53 @@ pub fn sign_merge_of(statement: &str, witness: &str) -> Res<String> {
 #[wasm_bindgen(js_name = signMerge)]
 pub fn sign_merge(statement: &str, witness: &str) -> Result<String, JsError> {
     js(sign_merge_of(statement, witness))
+}
+
+pub fn sign_rage_exit_of(
+    private_key: &str,
+    chain_id: u64,
+    commitment_index: u64,
+    burn_salt: &str,
+) -> Res<String> {
+    let k = Keys::of(fr(private_key)?);
+    let asked = RageExit {
+        chainId: U256::from(chain_id),
+        commitmentIndex: U256::from(commitment_index),
+        ..Default::default()
+    };
+    let mut w = check::RageExitWitness {
+        auth_key: [k.auth_key.x, k.auth_key.y].map(u256),
+        nullifying_key: u256(k.nullifying_key),
+        burn_salt: u256(fr(burn_salt)?),
+        signature: check::Signature::default(),
+    };
+    let s = check::rage_exit_statement(&asked, &w)?;
+    w.signature = check::sign(k.auth_secret, check::rage_exit_message(&s));
+    serde_json::to_string(&Signed {
+        statement: s,
+        witness: w,
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// The statement a rage exit proves for the deposit at `commitment_index` to the burn address `private_key` owns with
+/// `burn_salt`, and the attester's witness for it: `{statement, witness}`. The statement is the public signals the
+/// proof and the attestation cover, so it names the burn address and the deposit's nullifier. The witness has the
+/// signing and nullifying keys in place of the private key, and the owner's signature on the statement. Fails, with
+/// the reason, where the attester would refuse the witness.
+#[wasm_bindgen(js_name = signRageExit)]
+pub fn sign_rage_exit(
+    private_key: &str,
+    chain_id: u64,
+    commitment_index: u64,
+    burn_salt: &str,
+) -> Result<String, JsError> {
+    js(sign_rage_exit_of(
+        private_key,
+        chain_id,
+        commitment_index,
+        burn_salt,
+    ))
 }
 
 pub fn seal_of(info: &[u8], public_key: &[u8], msg: &str, pad_to: usize) -> Res<Vec<u8>> {
@@ -787,5 +834,26 @@ mod tests {
             check::merge(&s, got["witness"].to_string().as_bytes()),
             Ok(())
         );
+
+        let (s, w) = check::tests::exit();
+        let exit = |salt: U256| {
+            sign_rage_exit_of(
+                &sk,
+                s.chainId.to(),
+                s.commitmentIndex.to(),
+                &salt.to_string(),
+            )
+        };
+        let got: Value = serde_json::from_str(&exit(w.burn_salt).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RageExit>(got["statement"].clone()).unwrap(),
+            s
+        );
+        assert_eq!(
+            check::rage_exit(&s, got["witness"].to_string().as_bytes()),
+            Ok(())
+        );
+        // a salt without the proof of work has no burn address to exit from
+        assert!(exit(w.burn_salt + U256::from(1)).is_err());
     }
 }

@@ -878,7 +878,7 @@ export async function advanceSpend(ctx: Ctx, op: SpendOperation): Promise<void> 
   }
   if (op.status !== 'pending') return;
   if (step.stage === 'proved') {
-    const attestation = await attest(c.chain, step.statement!, step.witness!);
+    const attestation = await attest(c.chain, 'transact', step.statement!, step.witness!);
     step.request = { ...step.request!, attestation };
     delete step.witness; // it holds the inputs' openings; the attestation is all that is needed of it now
     step.stage = 'attested';
@@ -920,9 +920,8 @@ export async function advanceSpend(ctx: Ctx, op: SpendOperation): Promise<void> 
           `the transaction keeps reverting: ${result.reverted}`,
         );
       // proved and attested again with the same outputs, next sync, it gets past a root an emergency took back or an
-      // attester replaced since. Any other refusal a fresh attestation meets too, and a withdrawal's attestation
-      // spends one of the few screenings its notes get: the request is relayed again as it is, after a wait, as what
-      // refuses it (a fee that rose, a paused token) is no other at once
+      // attester revoked since. Any other refusal a fresh proof meets too: the request is relayed again as it is, after
+      // a wait, as what refuses it (a fee that rose, a paused token) is no other at once
       if (result.stale) step.stage = 'noted';
       await ctx.save();
       if (!result.stale) throw new Later('unavailable', `transact-relayer: ${result.reverted}`);
@@ -996,7 +995,7 @@ async function advanceMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Prom
     } catch (e) {
       return fail('invalid', `the attester would refuse this merge: ${(e as Error).message}`);
     }
-    const attestation = await attest(c.chain, statement, witness, step.inputs.length);
+    const attestation = await attest(c.chain, 'merge', statement, witness, step.inputs.length);
     const { tokenId, commitmentRoot, aspRoot, noteHash, fee, feeRecipient, nullifiers } = statement;
     step.witness = witness;
     step.statement = statement;
@@ -1032,9 +1031,8 @@ async function advanceMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Prom
     }
     if (job.status !== 'done') {
       const why = job.error ?? 'the merge prover refused it';
-      // the prover's own failure is built again only after a wait: its enclave is no better at once, and building
-      // the merge again takes a screening. It counts as a refusal does, as a merge that brings the enclave down
-      // fails the same way
+      // the prover's own failure is built again only after a wait: its enclave is no better at once. It counts as a
+      // refusal does, as a merge that brings the enclave down fails the same way
       return refused(why, true, PROVER_FAILED.test(why) ? 'merge prover' : undefined);
     }
     const [proof] = decodeAbiParameters(NOVA_PROOF, job.proof!);
@@ -1061,8 +1059,8 @@ async function advanceMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Prom
       }
       // as a JoinSplit's: relayed again next sync rather than proved again
       if (result.spent) fail('indexer-mismatch', 'the relayer finds an input spent that the indexer does not show');
-      // as a JoinSplit's: built again only where a fresh attestation and proof pass, as each costs a screening and
-      // minutes of the prover; else relayed again as it is, after a wait
+      // as a JoinSplit's: built again only where a fresh attestation and proof pass, as that costs minutes of the
+      // prover; else relayed again as it is, after a wait
       step.sent = true;
       return refused(result.reverted, result.stale, result.stale ? undefined : 'transact-relayer');
     }

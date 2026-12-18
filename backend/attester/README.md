@@ -1,23 +1,32 @@
 # attester
 
-Signs the statements of `Verifier.transact` and `Verifier.merge` (EIP-712 `Transact` and `Merge`)
-once it has checked them. It is insurance against circuit soundness bugs, plus the AML check on
-withdrawals. It is a host process and an AWS Nitro Enclave on the same instance. One host serves
-every chain in `CHAINS` (`backend/README.md`), each against its own indexer, and one enclave
-signs for them all, since it is chain-agnostic.
+Signs the statements of `Verifier.transact`, `Verifier.merge` and `Verifier.rageExit`, and of the ledger's
+`proveRootTransition` (EIP-712 `Transact`, `Merge`, `RageExit` and `RootTransition`), once it has checked them. It is a
+second, independent check beside every proof: a forged proof moves nothing without its signature. It is a host process
+and an AWS Nitro Enclave on the same instance. One host serves every chain in `CHAINS` (`backend/README.md`), and one
+enclave signs for them all.
 
 ## Why it looks like this
 
-**The host checks the public statement, the enclave checks the witness.** A request is checked in
-order of cost:
+**Anyone may run one.** A signature that only one operator's enclave gives would let that operator refuse an exit.
+So the contracts take the signature of any enclave that runs an allowed image, whoever hosts it:
 
-1. the host: `chainId` is this chain's, and `commitmentRoot` is a root the indexer derived itself;
-2. the enclave: the witness, sealed to it, proves exactly this statement;
-3. the host: for a withdrawal, the recipient passes Chainalysis. Only requests with a valid witness
-   get this far, so junk cannot use up the Chainalysis quota.
+- An enclave makes its signing key as it starts and never lets it out. Its attestation document, signed by AWS, names
+  the image it runs (PCR0) and that key's address.
+- Each chain's `AttesterRegistry` checks such a document on chain and records the key (`scripts/register.sh`, which
+  anyone may run for any enclave). It allows images, never operators or keys.
+- So the image is the whole of what is trusted: its source is public, and a commit builds the same PCR0 on any
+  machine (`backend/eif.sh`).
+- A new image takes every registry and every wallet to name it, so little moves one. The enclaves are a workspace of
+  their own (`backend/enclave`) with a lockfile of their own, built from that directory, the protocol crate and
+  `zkp` alone: a node's code or dependencies never reach an image. `backend/enclave/pcr0s` holds what the commit
+  builds, and CI fails a change that moves a PCR0 without saying so there.
 
-The enclave signs, and the host returns the signature only if step 3 passes. A compromised host
-defeats steps 1 and 3, but not step 2.
+**The enclave checks everything a signature vouches for; the host decides nothing.** A host passes requests on, and
+whoever runs one can send its enclave anything. So nothing the host says is trusted, and no check lives outside the
+enclave: none there could be enforced on a host someone else runs. That is why the attester screens no recipient.
+Screening is the relayer's, for what it sends (`backend/transact-relayer`), and the protocol's `Blocklist` holds for
+everyone.
 
 **The witness is checked against the protocol's definitions, not against the circuits.**
 `proto/src/check.rs` recomputes the statement from the witness with the native primitives in
@@ -47,42 +56,20 @@ elements (never reduced mod p), conservation, distinct nullifiers, and a zero re
 contract enforces the rest: fresh nullifiers, an accepted `aspRoot`, a proved root, a nonzero
 recipient on a withdrawal, and an intent it knows.
 
-**Only roots the indexer derived itself are attested.** A circuit soundness bug could put a forged
-root into `provedRoots`, and the indexer recomputes every proved root. The host polls `/roots/{p}`
-every 2 s and keeps the roots whose entry says they match.
+A rage exit is checked the same way, with no ASP: the nullifier and the burn address are those of the witness's keys
+and salt, the address has its proof of work, and its owner signed the exit. The contract finds the deposit at that
+address in the ledger itself.
 
-- Before it adds new roots, it checks the newest one with this chain's `provedIn`, so another
-  chain's indexer cannot have its roots attested here. That says whether the chain proved it at
-  all: in an emergency the ledger accepts no root above its bound, which the contract enforces.
-- A root later reorged away stays in memory but fails on chain.
+**A root is appended, not trusted.** A root transition's witness is the tree's frontier before it and the
+commitments it adds, in the clear: they are public. The enclave checks the frontier against the root the transition
+starts from, appends each commitment's leaf, and signs only the root and the hash chain that gives. The ledger holds
+the hash chain of every commitment, so a signature over other commitments than the chain's fails there. A soundness
+bug in the root circuit therefore forges no root: the forger would also need an enclave to append wrongly.
 
-**While Chainalysis is down, the Blocklist alone decides.**
-
-- `Low` and `Medium` pass; `High` and `Severe` get 403.
-- Any other answer, a 429 or a timeout gets 503, and the client retries.
-- Once Chainalysis has been down for `FALLBACK_SECS` (5 minutes), a screening it fails is decided by
-  the protocol's `Blocklist` alone, at once. An outage holds withdrawals back only that long, and
-  Chainalysis still decides every recipient it answers about.
-- Down is what a probe finds, asking about a fixed address every 30 s. A client chooses when its own
-  screenings fail: it can add load until Chainalysis's rate limit refuses them, or retry until one
-  hits a blip. So its screenings never count, and the probe takes a 429 for the answer it is.
-- Private transfers have no recipient and are never screened. A merge's `feeRecipient` is, when it
-  is paid a fee: the fee is a public withdrawal, so a large one to oneself would otherwise skip
-  screening.
-
-**Screenings take turns, so that no client uses up the key the ASP shares.** With one note, a
-client could otherwise sign withdrawals to any number of recipients and have each one screened.
-While Chainalysis refuses for its rate limit, the ASP approves no deposit and withdrawals get 503.
-
-- The attester screens at most 10 a second, every chain together, of the 40 Chainalysis allows. A
-  screening waits up to 2 s for its turn, then gets 429.
-- A note gets 3 screenings at once, then one per 5 minutes, whatever the recipients. Every
-  nullifier of the statement counts, so a dummy `in1`, which is free to pick, cannot stand in for
-  the real `in0`.
-- Only a statement the enclave signed takes a turn, so junk takes none and never reaches
-  Chainalysis.
-- A client holding 3000 notes can still take the attester's share and hold withdrawals back for as
-  long as it keeps going. The ASP's share stays its own.
+A move over many commitments is attested in parts, so that no request has to carry them all. Moves compose: with
+the enclave's own signature on the move from the old state to a state between, the witness is the frontier there and
+the commitments after it. The enclave takes only a signature of its own key, which it makes at each start, so a part
+it signed stands for commitments it appended.
 
 **The host never sees a witness.** Wallets seal it to the enclave's X25519 key with HPKE. The host
 can still replay a sealed witness under statements of its own, so a witness that does not prove
@@ -93,24 +80,13 @@ takes can tell the host which inputs are burns, and whether a transact's second 
 and a merge's owners do not sign its ASP root, so a merge of notes alone proves any, and one with a
 burn does not. The enclave logs nothing about a request.
 
-**The signing key never leaves the enclave.** It is a secp256k1 KMS data key pair:
-
-1. Once, an admin generates it with `generate-data-key-pair-without-plaintext`. That yields its
-   public key and its private half encrypted under a KMS key. The private half never exists in
-   plaintext outside KMS.
-2. At boot the enclave makes a throwaway RSA key and an NSM attestation document over it, which
-   carries the enclave image's measurement (PCR0).
-3. `zerc20-attester load-key` calls `kms decrypt` on the blob with that document as `Recipient`.
-   KMS checks the document and the key policy's PCR0, and returns the key encrypted to the RSA key
-   (CMS). The host only ever holds ciphertext.
-4. The enclave decrypts it and signs in memory. `load-key` does nothing while the enclave has a key,
-   so a deployment runs it as root every minute, which loads the key again after a restart.
-
-`load-key` is apart from the host that serves, which waits for the key and never holds AWS
-credentials: on the instance only root reaches them, and the serving host runs as another user.
-
-Not KMS `Sign`: attestation conditions do not apply to it, and the host holds the same IAM
-credentials.
+**The signing key exists in one enclave's memory.** It is made at each start, from the kernel's randomness mixed
+with the hypervisor's. Nothing stores it and nothing can load one, so there is no key for a host, an operator or a
+cloud account to take or to hand to other code. The price is that a restarted enclave signs with a key no registry
+holds: its signatures count from when its document is registered on each chain. Until then its host serves the
+document and answers every request for a signature as unavailable, so that a wallet waits and relays nothing the
+chain would refuse. A registry takes a document for an hour after it is made, so one that leaked later registers
+nothing.
 
 **The enclave binary has no development path.** In development the host runs the same logic in
 its own process, over a loopback socket, with `DEV_SIGNING_KEY`. Nothing the host sends can switch
@@ -118,24 +94,26 @@ a real enclave into it.
 
 ## API
 
-|                    |                                                                                                                                                                                |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET /attestation` | `{publicKey, attestation, address}`: the key to seal witnesses to (32 bytes), the NSM attestation document over it (base64, `null` in development), and the attester's address |
-| `POST /transact`   | `{statement, witness}` → `{attestation}`                                                                                                                                       |
-| `POST /merge`      | `{statement, witness}` → `{attestation}`                                                                                                                                       |
+|                    |                                                                                                                                                                                      |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /attestation` | `{publicKey, attestation, address}`: the key to seal witnesses to (32 bytes), a fresh NSM attestation document (base64, `null` in development), and the address the enclave signs as |
+| `POST /transact`   | `{statement, witness}` → `{attestation}`                                                                                                                                             |
+| `POST /merge`      | `{statement, witness}` → `{attestation}`                                                                                                                                             |
+| `POST /rage-exit`  | `{statement, witness}` → `{attestation}`                                                                                                                                             |
+| `POST /root`       | `{statement, witness}` → `{attestation}`; the witness is not sealed                                                                                                                  |
 
-- `statement` is `TransactSignals` (`{tokenId, chainId, commitmentRoot, aspRoot, nullifier0, …}`)
-  or `{tokenId, chainId, commitmentRoot, aspRoot, nullifiers, noteHash, fee, feeRecipient}`.
-  Numbers are decimal or `0x` strings.
-- `attestation` is the 65-byte signature (`r‖s‖v`) that goes into `TransactRequest.attestation` or
-  `MergeRequest.attestation`.
+- `statement` is `TransactSignals` (`{tokenId, chainId, commitmentRoot, aspRoot, nullifier0, …}`),
+  `{tokenId, chainId, commitmentRoot, aspRoot, nullifiers, noteHash, fee, feeRecipient}`,
+  `{nullifier, chainId, commitmentIndex, burnAddress}` or
+  `{oldIndex, oldHashChain, oldRoot, newIndex, newHashChain, newRoot}`. Numbers are decimal or `0x` strings.
+- `attestation` is the 65-byte signature (`r‖s‖v`) that goes beside the proof, in the domain of this chain's
+  `AttesterRegistry` (`zERC20 Attester`, version 1).
+- The document's `public_key` is the key witnesses are sealed to, and its `user_data` the signing key's address.
 
-| status | meaning                                                                                                               |
-| ------ | --------------------------------------------------------------------------------------------------------------------- |
-| 400    | wrong chain, a root the indexer has not derived (yet: retry), or a witness that does not prove the statement          |
-| 403    | the withdrawal recipient (or a merge's fee recipient) fails screening                                                 |
-| 429    | the statement's notes, or the attester as a whole, have used up their screenings for now: retry later                 |
-| 503    | the enclave is unavailable or has no key yet, or screening failed with Chainalysis down for less than `FALLBACK_SECS` |
+| status | meaning                                                     |
+| ------ | ----------------------------------------------------------- |
+| 400    | wrong chain, or a witness that does not prove the statement |
+| 503    | the enclave is unavailable                                  |
 
 **Witnesses.** Plaintext is JSON:
 
@@ -146,7 +124,12 @@ a real enclave into it.
 - merge: `{inputs: [{is_burn, auth_key, nullifying_key, signature, commitment_index, commitment_siblings,
 note_value, note_salt, burn_salt, burn_from, burn_value, asp_siblings}, …], out_public_key, out_salt}`. These are
   `zkp::merge::MergeStep`'s fields; the output's opening is given once. The merge prover takes the same.
-- The wallet core's `signTransact` and `signMerge` make both from the witness the wallet proves with.
+- rage exit: `{auth_key, nullifying_key, burn_salt, signature}`.
+- root: `{frontier, commitments}`, the 32 nodes `zkp::tree::IncrementalTree::frontier` gives at `oldIndex` and each
+  commitment's four fields, as plain JSON. With `proved: {index, hash_chain, root, attestation}`, the attestation
+  this enclave gave for the move from `oldIndex` to that state, both start from that state instead.
+- The wallet core's `signTransact`, `signMerge` and `signRageExit` make the first three from the witness the wallet
+  proves with.
 
 **Sealing.** The wire format is the encapsulated key (32 bytes) followed by the ciphertext, as `0x`
 hex. `zerc20_attester_proto::seal` is the reference.
@@ -169,45 +152,38 @@ fetch `/attestation` again. Behind a load balancer, keep each wallet on one inst
 
 ## Run
 
-| env                                         |                                                                                                                                                                             |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RPC_URL`, `VERIFIER`                       |                                                                                                                                                                             |
-| `INDEXER_URL`                               | this chain's indexer origin, not the CDN                                                                                                                                    |
-| `CHAINALYSIS_API_KEY` or `DEV_PASS_ALL=1`   | exactly one. `DEV_PASS_ALL` passes every recipient, for development. The API takes no chain: on a testnet it screens an address by its mainnet record, which a testnet uses |
-| `CHAINALYSIS_API_BASE_URL`, `FALLBACK_SECS` | default `https://api.chainalysis.com`, 300                                                                                                                                  |
-| `ENCLAVE_CID`                               | production: the enclave's CID (default 16)                                                                                                                                  |
-| `KMS_KEY_ID`, `ATTESTER_KEY_BLOB`           | `load-key` only, with `ENCLAVE_CID`: the KMS key, and the file holding the key pair's encrypted private half                                                                |
-| `DEV_SIGNING_KEY`                           | development, instead of an enclave: runs the enclave's logic in this process with this key                                                                                  |
-| `LISTEN`, `RUST_LOG`                        | default `0.0.0.0:3002`, `info`                                                                                                                                              |
+| env                   |                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------ |
+| `RPC_URL`, `REGISTRY` | the chain, and its `AttesterRegistry`, in whose domain the enclave signs                   |
+| `ENCLAVE_CID`         | production: the enclave's CID (default 16)                                                 |
+| `DEV_SIGNING_KEY`     | development, instead of an enclave: runs the enclave's logic in this process with this key |
+| `LISTEN`, `RUST_LOG`  | default `0.0.0.0:3002`, `info`                                                             |
 
-**Development** needs no Nitro, KMS or Chainalysis:
+**Development** needs no Nitro:
 
 ```sh
-DEV_SIGNING_KEY=0x… DEV_PASS_ALL=1 RPC_URL=… VERIFIER=… INDEXER_URL=… cargo run -p zerc20-attester
+DEV_SIGNING_KEY=0x… RPC_URL=… REGISTRY=… cargo run -p zerc20-attester
 KEEP=1 backend/attester/scripts/e2e.sh   # or: a whole local stack, left running after the e2e
 ```
 
-Register the development key with `Verifier.addAttester`. `scripts/e2e.sh` does that for its own
-key (anvil account 3).
+A local chain's registry takes a document nothing signed, so `Deploy.s.sol` registers the development key there
+(`ATTESTERS`). On any other chain only an enclave's key registers.
 
 ```sh
 cargo test -p zerc20-attester
-cargo test -p zerc20-attester --features enclave --bin enclave  # the KMS key unwrapping
 backend/attester/scripts/e2e.sh
 ```
 
-The e2e runs on anvil, Postgres and the indexer with `IndexerFixture`. `examples/e2e.rs` plays the
-wallet:
+The e2e runs on anvil, Postgres and the indexer with `IndexerFixture`. `examples/e2e.rs` plays the wallet and the
+root prover:
 
-- It makes notes and a burn deposit with known openings, gets the ASP to approve the deposit, and
-  proves the true root.
-- It has the attester sign a withdrawal from the deposit plus a note, a private transfer, and a
-  merge. It submits each one, so the contract checks the signatures.
-- It covers rejections: a tampered statement, a root the indexer did not derive, another chain, and
-  Chainalysis down for less than `FALLBACK_SECS` and for longer.
+- It makes notes and burn deposits with known openings, and gets the ASP to approve one.
+- It has the attester sign the root over them, a withdrawal from the deposit plus a note, a private transfer, a
+  merge, and a rage exit of the other deposit. It submits each one, so the contracts check the signatures.
+- It covers refusals: a root the commitments do not give, a tampered statement, another chain, and an exit its owner
+  did not sign.
 
-It needs what the indexer's e2e needs, and has to run outside the Claude Code sandbox for the same
-reason.
+It needs what the indexer's e2e needs, and has to run outside the Claude Code sandbox for the same reason.
 
 ## Deploy on Nitro
 
@@ -217,102 +193,27 @@ reason.
    backend/eif.sh attester attester.eif
    ```
 
-   Pin the PCR0 it prints, never one a host recorded:
-   the key policy and every wallet trust it, and a host is what they guard against. The same commit
-   prints the same PCR0 on any machine, so anyone can check it by building.
+   Trust the PCR0 it prints, never one a host recorded: registries and every wallet trust it, and a host is what they
+   guard against. The same commit prints the same PCR0 on any machine, so anyone can check it by building.
 
-2. **Create a symmetric KMS key with this policy.**
-   - The Deny statements make the attestation mandatory. A negated condition is true when the key
-     is absent, so a plain `Decrypt` is refused even with an IAM grant, and `ReEncrypt` cannot route
-     around it.
-   - The admin role can rewrite the policy, so guard it like the protocol's `ADMIN_ROLE`. It gets `kms:*`, which is
-     no more than that: the Deny statements bind it too. (A narrower list must still hold
-     `GenerateDataKeyPairWithoutPlaintext`, which makes the key pair, and what CloudFormation calls on updates.)
-   - Admin is the account narrowed by `aws:PrincipalArn`, not one role's ARN: an SSO role is renamed when its
-     permission set is made again, and a key naming only the old role is left with no admin. For an SSO role, end
-     the pattern in `AWSReservedSSO_<permission set>_*`.
-   - `NoOneElseManages` keeps every other role of the account off the key, whatever its IAM policies grant.
-   - Never name an all-zero PCR0: that is what a `--debug-mode` enclave measures.
-   - During an upgrade, list both PCR0 values.
-
-   ```json
-   {
-     "Version": "2012-10-17",
-     "Statement": [
-       {
-         "Sid": "Admin",
-         "Effect": "Allow",
-         "Principal": { "AWS": "arn:aws:iam::<account>:root" },
-         "Action": "kms:*",
-         "Resource": "*",
-         "Condition": { "ArnLike": { "aws:PrincipalArn": "arn:aws:iam::<account>:role/<admin pattern>" } }
-       },
-       {
-         "Sid": "NoOneElseManages",
-         "Effect": "Deny",
-         "Principal": "*",
-         "NotAction": "kms:Decrypt",
-         "Resource": "*",
-         "Condition": { "ArnNotLike": { "aws:PrincipalArn": "arn:aws:iam::<account>:role/<admin pattern>" } }
-       },
-       {
-         "Sid": "EnclaveDecrypt",
-         "Effect": "Allow",
-         "Principal": { "AWS": "arn:aws:iam::<account>:role/<attester-host>" },
-         "Action": "kms:Decrypt",
-         "Resource": "*",
-         "Condition": { "StringEqualsIgnoreCase": { "kms:RecipientAttestation:ImageSha384": "<PCR0>" } }
-       },
-       {
-         "Sid": "NoDecryptOutsideTheEnclave",
-         "Effect": "Deny",
-         "Principal": "*",
-         "Action": "kms:Decrypt",
-         "Resource": "*",
-         "Condition": { "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:ImageSha384": "<PCR0>" } }
-       },
-       {
-         "Sid": "NoReEncrypt",
-         "Effect": "Deny",
-         "Principal": "*",
-         "Action": ["kms:ReEncryptFrom", "kms:ReEncryptTo"],
-         "Resource": "*"
-       }
-     ]
-   }
-   ```
-
-3. **Generate the key pair once, and keep both outputs:**
-
-   ```sh
-   aws kms generate-data-key-pair-without-plaintext --key-id $KMS_KEY_ID --key-pair-spec ECC_SECG_P256K1 > kp.json
-   jq -r .PrivateKeyCiphertextBlob kp.json | base64 -d > attester-key.blob   # ATTESTER_KEY_BLOB
-   pub=$(jq -r .PublicKey kp.json | base64 -d | tail -c 64 | xxd -p -c 64)
-   cast to-check-sum-address 0x$(cast keccak 0x$pub | tail -c 41)            # the attester's address
-   ```
-
-4. **Register that address, and only that one**, with `Verifier.addAttester`, an `ADMIN_ROLE` call through the
-   `AccessManager` (`contracts/README.md`).
-   - Never register the address the host logs. The host knows the enclave's RSA key, so a
-     compromised host could load a key of its own, and registering it would let the host sign
-     anything.
-   - The logged address is only a cross-check. Unless it matches, nothing the enclave signs is
-     accepted.
-
-5. **Run it:**
+2. **Run it**, on an instance with Nitro Enclaves enabled:
 
    ```sh
    nitro-cli run-enclave --eif-path attester.eif --cpu-count 2 --memory 1024 --enclave-cid 16
-   KMS_KEY_ID=… ATTESTER_KEY_BLOB=attester-key.blob zerc20-attester load-key   # as root, again after each restart
-   CHAINALYSIS_API_KEY=… RPC_URL=… VERIFIER=… INDEXER_URL=… zerc20-attester      # as any other user
+   RPC_URL=… REGISTRY=… zerc20-attester
    ```
 
-   - Never use `--debug-mode`: it zeroes the PCRs, so KMS refuses the key anyway.
-   - `load-key` needs the AWS CLI v2 and an instance role allowed to `kms:Decrypt`. Keep the
-     serving host from that role: it is what the public talks to.
-   - The host serves only once the enclave holds the key, and logs `the enclave signs as 0x…`.
+   Never use `--debug-mode`: it zeroes the PCRs, which no registry allows, and lets the host read the enclave.
 
-6. **Check:**
-   - a plain `aws kms decrypt` of the blob from the host fails with AccessDenied;
-   - the `/attestation` document verifies;
-   - one testnet transact goes through.
+3. **Register its key** on each chain, from any machine and any account with gas:
+
+   ```sh
+   ATTESTER_URL=https://… RPC_URL=… REGISTRY=0x… backend/attester/scripts/register.sh --account <keystore>
+   ```
+
+   The registry takes it if the image is one it allows (`allowImage`, the operator's call through the `AccessManager`:
+   `contracts/README.md`). Checking one document costs most of a transaction's gas limit, after one transaction for
+   each certificate above it that the chain has not seen. Again after every start of the enclave.
+
+4. **Check:** the `/attestation` document verifies, `AttesterRegistry.isAttester` holds for its address, and one
+   testnet transact goes through.

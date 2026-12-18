@@ -7,13 +7,14 @@ members = [
     "backend/asp",
     "backend/attester",
     "backend/attester/proto",
-    "backend/enclave",
     "backend/merge-prover",
     "backend/transact-relayer",
     "backend/deposit-relayer",
     "backend/watcher",
     "backend/treasurer",
 ]
+# the enclaves' own workspace, which the nodes take the enclaves' logic and protocol from
+exclude = ["backend/enclave"]
 resolver = "2"
 
 # Production code neither unwraps nor expects: what can fail returns an error, and the rare invariant no type can carry

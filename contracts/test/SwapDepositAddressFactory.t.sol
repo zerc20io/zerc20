@@ -59,7 +59,7 @@ contract SwapDepositAddressFactoryTest is Test {
     function test_onlyTheDeployerSwaps() public {
         Deploy.Deployment memory d = new Deploy().deploy("test.swap", false);
         SwapDepositAddressFactory script = new SwapDepositAddressFactory();
-        vm.expectPartialRevert(SwapDepositAddressFactory.NotTheDeployer.selector);
+        vm.expectPartialRevert(ProtocolDeployer.NotTheDeployer.selector);
         script.swap("test.swap", address(0xBAD), d.accessManager, ITokenRegistry(d.factory));
     }
 }

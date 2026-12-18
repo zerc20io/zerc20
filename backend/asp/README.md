@@ -27,8 +27,8 @@ deposit. This trades screening for liveness, so that one sender or an outage can
 later deposit for long. Each fallback is logged, and `/status` says how long Chainalysis has been
 down, as a probe of a fixed address every 30 s finds it, so that the watcher can tell people. A
 429 is not a failure here: anyone can bring it about with deposits, and with withdrawals through
-the attester, which a deployment gives the same key, and so time a fallback for a deposit of their
-own. The attester keeps to its own share of the key.
+the transact relayer, which a deployment gives the same key, and so time a fallback for a deposit
+of their own. The relayer keeps to its own share of the key.
 
 **Only transfers are approved.** The ASP cannot tell a deposit to a burn address from any other
 transfer, since burn addresses are hash-derived, so it screens every transfer. A note, or any tag

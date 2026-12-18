@@ -200,10 +200,14 @@ theorem exec_spent {s s' : State} {a : Action} (hs : exec h E A a s = some s') :
     simp only [exec, CommitmentLedger.checkpointBefore, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
     obtain ⟨-, -, -, rfl⟩ := hs; simp [Action.spends]
-  | proveRoot new ws =>
+  | proveRoot new att ws =>
     simp only [exec, CommitmentLedger.proveRootTransition, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs
-    obtain ⟨-, -, -, -, -, -, -, rfl⟩ := hs; simp [Action.spends]
+    obtain ⟨-, -, -, -, -, -, -, -, rfl⟩ := hs; simp [Action.spends]
+  | register a image =>
+    simp only [exec, AttesterRegistry.register, bind, Option.bind_eq_some_iff, guard_eq_some_unit,
+      exists_const, Option.pure_def, Option.some.injEq] at hs
+    obtain ⟨-, rfl⟩ := hs; simp [Action.spends]
   | publishAspRoot c a =>
     simp only [exec, Verifier.publishAspRoot, bind, Option.bind_eq_some_iff,
       guard_eq_some_unit, exists_const, Option.pure_def, Option.some.injEq] at hs

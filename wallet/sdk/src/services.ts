@@ -1,6 +1,6 @@
 // The attester, the merge prover and the relayers. Each sees only what it must: the attester's and the prover's hosts
-// see the public statement and a witness sealed to their enclave, the transact-relayer a finished request, the
-// deposit-relayer a burn address.
+// see the public statement and a witness sealed to their enclave, the transact-relayer a finished request, whose
+// withdrawal recipient it screens, the deposit-relayer a burn address.
 
 import { type Address, type Hex, bytesToHex, getAddress, hexToBytes, toFunctionSelector, zeroAddress } from 'viem';
 import { type Chain, type Referrer, type Refund, factoryArgs } from './chain.js';
@@ -8,8 +8,8 @@ import { core } from './core.js';
 import { WalletError, fail } from './errors.js';
 import { LOCAL_CHAIN_ID, type Network, type ProverTrust, loopback } from './network.js';
 
-/** A transact witness is sealed padded to this, and a merge's to `MERGE_PAD` per input, so its size does not leak the
- * amounts' digits (`backend/attester/README.md`). */
+/** A transact's or a rage exit's witness is sealed padded to this, and a merge's to `MERGE_PAD` per input, so its size
+ * does not leak the amounts' digits. */
 const WITNESS_PAD = 16 * 1024;
 const MERGE_PAD = 8 * 1024;
 
@@ -72,9 +72,9 @@ export async function enclaveKey(chain: Chain, url: string, trust: ProverTrust, 
   }
 }
 
-/** An error whose next try waits `LATER_MS`, as one made at once meets the same answer. An attester or a merge prover
- * that answers a statement with 429 or 503 says so itself: a quota used up, a queue that is full, or its enclave or its
- * screening down, and an attester whose screening failed spends one of the notes' few screenings on each try. */
+/** An error whose next try waits `LATER_MS`, as one made at once meets the same answer. A server that answers 429 or
+ * 503 says so itself: a queue that is full, an enclave that is down, or the relayer's screening out of turns or
+ * failing, where each try spends one of the few screenings the notes get. */
 export class Later extends WalletError {}
 export const LATER_MS = 60_000;
 
@@ -84,10 +84,16 @@ function refusal(what: string, r: { status: number; body: string }): never {
   return fail(r.status === 400 ? 'invalid' : 'unavailable', `${what}: ${r.body}`);
 }
 
-/** The attester's signature over `statement`, once its enclave has checked `witness` (JSON): a JoinSplit's, or with
- * `inputs`, a merge's of that many inputs. */
-export async function attest(chain: Chain, statement: object, witness: string, inputs?: number): Promise<Hex> {
-  const [path, pad] = inputs === undefined ? ['transact', WITNESS_PAD] : ['merge', MERGE_PAD * inputs];
+/** The attester's signature over `statement`, once its enclave has checked `witness` (JSON): a JoinSplit's, a rage
+ * exit's, or a merge's of `inputs` inputs. */
+export async function attest(
+  chain: Chain,
+  path: 'transact' | 'merge' | 'rage-exit',
+  statement: object,
+  witness: string,
+  inputs = 1,
+): Promise<Hex> {
+  const pad = path === 'merge' ? MERGE_PAD * inputs : WITNESS_PAD;
   for (let attempt = 0; ; attempt++) {
     const sealed = bytesToHex(core.sealWitness(await attesterKey(chain), witness, pad));
     const r = await post<{ attestation: Hex }>(
@@ -99,10 +105,6 @@ export async function attest(chain: Chain, statement: object, witness: string, i
     if (typeof r.body !== 'string') return r.body.attestation;
     // the enclave restarted with a new key between the fetch and the request
     if (r.body.includes('fetch /attestation again') && attempt === 0) continue;
-    // a screening's verdict: asking again gets the same, and spends the notes' screenings for nothing
-    if (r.status === 403) return fail('recipient-refused', `attester: ${r.body}`);
-    // a root its indexer has not derived yet is a 400 too, but one that passes, and soon
-    if (r.body.includes('retry once')) return fail('unavailable', `attester: ${r.body}`);
     return refusal('attester', { status: r.status, body: r.body });
   }
 }
@@ -152,7 +154,8 @@ const STALE = ['UnprovedRoot(uint64,uint256)', 'UnacceptedAspRoot(uint256)', 'Un
   (e) => toFunctionSelector(e),
 );
 
-/** Has the relayer submit `request`. A 400 means the call reverts, which includes "already landed". */
+/** Has the relayer submit `request`. A 400 means the call reverts, which includes "already landed", or that the
+ * relayer's screening refuses the withdrawal's recipient, which throws `recipient-refused`. */
 export const relay = (
   chain: Chain,
   request: object,
@@ -173,11 +176,15 @@ async function relayed<T>(chain: Chain, url: string, body: object): Promise<T | 
   const r = await post<T>(chain, url, body, 15 * 60_000);
   if (typeof r.body !== 'string') return r.body;
   if (r.status === 400) {
+    // a screening's verdict: asking again gets the same, and spends the notes' screenings for nothing
+    if (r.body.startsWith('RecipientRefused')) return fail('recipient-refused', `transact-relayer: ${r.body}`);
     const quotes = (selector: string) => (r.body as string).toLowerCase().includes(selector);
     return { reverted: r.body, spent: quotes(NULLIFIER_USED), stale: STALE.some(quotes) };
   }
   if (r.status === 409) throw new Relaying('unavailable', `transact-relayer: ${r.body}`);
-  return fail('unavailable', `transact-relayer: HTTP ${r.status}: ${r.body}`);
+  // a 429 or a 503 says to come back later, as its screening out of turns or failing does: the same request goes
+  // again after a wait, and lands at most once
+  return refusal('transact-relayer', { status: r.status, body: r.body });
 }
 
 export type MergeProver = NonNullable<Network['mergeProver']>;

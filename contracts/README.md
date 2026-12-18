@@ -39,7 +39,8 @@ flowchart TB
     V[Verifier] -- mint / commit note --> T
     V -- proved roots, hash chain --> L
     T -- checks --> BL[Blocklist]
-    A[AccessManager] -. owns .-> F & L & V & BL
+    V & L -- attester's signature --> R[AttesterRegistry]
+    A[AccessManager] -. owns .-> F & L & V & BL & R
 ```
 
 | Contract                                  | Role                                                                                                                                                                                                                                                                                                                              |
@@ -47,7 +48,8 @@ flowchart TB
 | `ZERC20`                                  | The token. `wrap` / `unwrap` against the underlying. Every transfer between two real accounts is appended to the ledger. Only the Verifier can pay out withdrawals (minted, or as the underlying) or append note hashes. ERC-2612 permits and ERC-3009 transfers with authorization (how x402 pays) go through the same transfer. |
 | `ZERC20Factory`                           | Creates one token per underlying asset and is the source of truth for `tokenId -> token`.                                                                                                                                                                                                                                         |
 | `CommitmentLedger`                        | Append-only stream of commitments under a SHA-256 hash chain, plus the registry of commitment-tree roots proven to follow from it.                                                                                                                                                                                                |
-| `Verifier`                                | Entry point of the private pool: `transact`, `merge` and `rageExit`. Keeps the nullifier set, accepted ASP roots, attesters, withdrawal fees and pause switches.                                                                                                                                                                  |
+| `Verifier`                                | Entry point of the private pool: `transact`, `merge` and `rageExit`. Keeps the nullifier set, accepted ASP roots, withdrawal fees and pause switches.                                                                                                                                                                             |
+| `AttesterRegistry`                        | The keys whose signature stands beside every proof: each held by an AWS Nitro Enclave of an allowed image, and registered by anyone with the enclave's attestation document, which it checks on chain.                                                                                                                            |
 | `Blocklist`                               | Sanctions list shared by every token.                                                                                                                                                                                                                                                                                             |
 | `AccessManager`                           | OpenZeppelin's, not upgradeable. Owns the protocol contracts and decides, by role, who may call which function after what delay.                                                                                                                                                                                                  |
 | `DepositAddress`, `DepositAddressFactory` | Counterfactual deposit addresses that turn a plain transfer into a burn deposit.                                                                                                                                                                                                                                                  |
@@ -96,12 +98,13 @@ values that are already canonical. Root proofs and rage exits both end at a chec
 | Proof                             | Groth16 (JoinSplit)                       | Nova (folding)                              | Groth16 (RageExit)                    |
 | Needs a proved root               | yes                                       | yes                                         | no, walks the hash chain              |
 | Burn deposits screened by the ASP | yes                                       | yes                                         | no                                    |
-| Needs an attester signature       | yes                                       | yes                                         | no                                    |
+| Needs an attester signature       | yes                                       | yes                                         | yes                                   |
 
 `rageExit` is the escape hatch. If a deposit cannot pass the ASP, or root proofs stop, the owner of
 the burn address can still get the funds back, but only publicly and only to the original sender.
 It derives the same nullifier as a private spend, so a deposit is either spent privately or
-refunded, never both.
+refunded, never both. Its attester signature is any registered enclave's, and anyone can run and
+register one, so no operator can refuse an exit.
 
 ## Safety layers
 
@@ -109,9 +112,19 @@ refunded, never both.
   approved that deposit, by its commitment index, in a set it published. The ASP screens the
   deposit's sender after the deposit, so an approval never carries over to a later deposit from
   the same sender.
-- **Attesters**: `transact` and `merge` also need an EIP-712 signature over the same public
-  statement from an allowed attester, meant to be a TEE that re-checks the witness. A soundness bug
-  in a circuit is therefore not enough on its own to move funds.
+- **Attesters**: every proof the protocol takes (`transact`, `merge`, `rageExit` and the ledger's
+  `proveRootTransition`) also needs an EIP-712 signature over the same public statement from an
+  attester, an AWS Nitro Enclave that re-checks the witness. A soundness bug in a circuit, or a
+  leaked setup, is therefore not enough on its own to move funds or forge a root.
+  - The `AttesterRegistry` allows enclave images (by PCR0), never keys or operators. An enclave
+    makes its key as it starts, and its attestation document, signed by AWS, names the image and
+    the key. Anyone registers the key with that document, which the registry checks on chain, so
+    whoever can run the public image can sign, and none of them can censor.
+  - Checking a document is Base's `nitro-validator`, deployed as its authors build it (the `nitro`
+    profile): one check takes most of a transaction's gas limit, which this project's compiler
+    settings would exceed.
+  - The registry screens nothing: a signature says a statement follows from a witness, and what
+    may be paid to whom is the `Blocklist`'s and each relayer's to decide.
 - **Blocklist**: a blocked account cannot send, receive, wrap or unwrap. A `transferFrom` spender is
   checked too. A relayer of an ERC-3009 transfer is not, since it cannot change what was signed.
 - **Pause**: the Verifier can stop everything globally or for a single token: private operations,
@@ -120,9 +133,9 @@ refunded, never both.
 
 ## Emergency and recovery
 
-A soundness bug in the root circuit lets anyone prove a forged root, one over leaves that are not
-in the ledger. The attester never signs for it, since the indexer derives every root itself. But
-nothing can be proved on top of a forged root, and on chain it looks like any other.
+A forged root, one over leaves that are not in the ledger, takes a soundness bug in the root
+circuit together with an attester image that signs a root it did not build. Nothing can be proved
+on top of a forged root, and on chain it looks like any other.
 
 - **`enterEmergency(bound)`**: the ledger proves no root, and accepts none above `bound`.
   - A guardian (the root-prover and the sentinel, each watching an indexer) or a pauser may call it.
@@ -140,35 +153,43 @@ nothing can be proved on top of a forged root, and on chain it looks like any ot
 
 The emergency is entered on the indexer's word, not on a proof. Any proof would go through the same
 broken verifier: someone with the bug could prove a "conflicting" root from genesis, and so freeze
-every note. The root-prover trusts the indexer the way the attester does. Its account can only stop
-the system, never resume it.
+every note. So the root-prover trusts the indexer for this. Its account can only stop the system,
+never resume it.
 
 ## Governance and upgrades
 
 The `AccessManager` owns every proxy. Calls go through `AccessManager.execute(target, data)`, which
 checks the caller's role for that function:
 
-| Role         | Id  | May call                                                                                                                                                                                                                                                                | Delay                                                              |
-| ------------ | --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `ADMIN_ROLE` | 0   | Every function not assigned below: upgrades, `upgradeTokenBeacon`, `recover`, `unpause`, `unpauseToken`, `addAttester`, `setAspPublisher`, `setJoinSplitVerifier`, `setRageExitVerifier`, `setMergeVerifier`, `transferOwnership`, and every role or assignment change. | Per member: none in development, a multisig's delay in production. |
-| `OPERATOR`   | 1   | `setFee`, `createToken`, `setTokenMetadata`, `setBlocked`, `setGuardian`.                                                                                                                                                                                               | None.                                                              |
-| `PAUSER`     | 2   | `pause`, `pauseToken`, `enterEmergency`, `revokeAspPublisher`, `revokeAttester`.                                                                                                                                                                                        | None.                                                              |
+| Role         | Id  | May call                                                                                                                                                                                                                                                 | Delay                                                              |
+| ------------ | --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `ADMIN_ROLE` | 0   | Every function not assigned below: upgrades, `upgradeTokenBeacon`, `recover`, `unpause`, `unpauseToken`, `setAspPublisher`, `setJoinSplitVerifier`, `setRageExitVerifier`, `setMergeVerifier`, `transferOwnership`, and every role or assignment change. | Per member: none in development, a multisig's delay in production. |
+| `OPERATOR`   | 1   | `setFee`, `createToken`, `setTokenMetadata`, `setBlocked`, `setGuardian`, `allowImage`.                                                                                                                                                                  | None.                                                              |
+| `PAUSER`     | 2   | `pause`, `pauseToken`, `enterEmergency`, `revokeAspPublisher`, `revokeImage`, and the validator's `revokeCert` and `revokeCerts`.                                                                                                                        | None.                                                              |
 
 - The operator cannot upgrade, resume or move funds. A fee tier is capped at 3%
   (`FeeSchedule.MAX_FEE_BPS`), and only an upgrade can raise the cap.
 - A broken circuit or a leaked setup: the pauser pauses at once, and the admin swaps that proof's
   verifier (`setJoinSplitVerifier`, `setRageExitVerifier`, `setMergeVerifier`), then resumes. A replacement takes the same public signals, and must reject an empty proof, so that an
   address answering every call cannot be put in. The root verifier is swapped by `recover`.
-- The pauser stops; only the admin resumes. Against a leaked ASP or attester key, the pauser
-  revokes it at once: `revokeAspPublisher` drops every ASP root, which stops transact and merge but
-  leaves rage exits, wraps, unwraps and transfers open. Naming a new one is the admin's.
+- The pauser stops; only the admin resumes. Against a leaked ASP key, the pauser revokes it at
+  once: `revokeAspPublisher` drops every ASP root, which stops transact and merge but leaves rage
+  exits, wraps, unwraps and transfers open. Naming a new one is the admin's.
+- An attester image is the operator's to allow, with no delay: a fix to the enclave's code is a new
+  image, and waiting out the admin's delay would leave either the flaw or no attester at all. That
+  makes the operator as trusted as the image, since an image that signs anything stands beside
+  every proof. The pauser revokes an image at once, with every key registered for it. No single key
+  can be revoked, which would let its caller choose who signs.
+- The pauser also revokes a certificate in the validator at once, as AWS does one whose key leaked:
+  a forged document under it would otherwise register a key. It stops registrations under that
+  certificate and leaves the keys already registered. Taking one back is the admin's.
 - A member with a delay `schedule`s a call and `execute`s it once the delay has passed, within a
   week, after which it expires. Without a delay, `execute` runs the call at once. Lowering a member's
   delay takes effect only after the difference.
 - `Deploy` gives the broadcaster all three roles with no delay. To hand over, `grantRole` to the new
   members, check that each can act, then `renounceRole` the broadcaster's three roles.
 - The manager cannot be upgraded. To replace it, the old one calls `transferOwnership(new)` on each
-  of the five proxies, and the new one calls `acceptOwnership` on each.
+  of the proxies it owns, and the new one calls `acceptOwnership` on each.
 - Core contracts are UUPS proxies with ERC-7201 namespaced storage. Tokens are beacon proxies, so
   the factory upgrades all of them at once.
 - A deposit address is an immutable clone. Its funds can only go to its burn address, its fee
@@ -208,6 +229,7 @@ into the burn address. A balance that does not exceed the fee cannot be flushed.
 ```sh
 forge soldeer install   # dependencies/ from foundry.toml, pinned by soldeer.lock
 forge build
+FOUNDRY_PROFILE=nitro forge build   # the attestation validator as it is deployed, into out-nitro/
 forge test
 ```
 
@@ -224,15 +246,21 @@ forge script script/Deploy.s.sol --sig "bootstrapAnvil()" --rpc-url $RPC_URL
 forge script script/Deploy.s.sol --rpc-url $RPC_URL --broadcast --private-key $PRIVATE_KEY
 ```
 
-| Variable        | Default                    | Meaning                                                                       |
-| --------------- | -------------------------- | ----------------------------------------------------------------------------- |
-| `DEPLOY_SALT`   | `zerc20.dev`               | Instance name. Proxy addresses derive from it; a used salt reverts.           |
-| `ASP_PUBLISHER` | broadcaster, on anvil only | The only account that may publish ASP roots. Required elsewhere.              |
-| `ATTESTERS`     | broadcaster, on anvil only | Comma-separated attester addresses. Required elsewhere.                       |
-| `DUMMY_USDC`    | `false`                    | Also list a DummyUSDC anyone may mint, as zUSDC. Anvil and the testnets only. |
+| Variable         | Default                    | Meaning                                                                                  |
+| ---------------- | -------------------------- | ---------------------------------------------------------------------------------------- |
+| `DEPLOY_SALT`    | `zerc20.dev`               | Instance name. Proxy addresses derive from it; a used salt reverts.                      |
+| `ASP_PUBLISHER`  | broadcaster, on anvil only | The only account that may publish ASP roots. Required elsewhere.                         |
+| `ATTESTER_PCR0S` | none                       | Comma-separated PCR0s of the attester images allowed from the start. Required off anvil. |
+| `ATTESTERS`      | broadcaster                | Anvil only: comma-separated attester keys, registered with no document.                  |
+| `DUMMY_USDC`     | `false`                    | Also list a DummyUSDC anyone may mint, as zUSDC. Anvil and the testnets only.            |
 
 - Verifiers and implementations sit at addresses derived from their code, so unchanged ones (above
   all the Nova deciders) are reused, also by a new `DEPLOY_SALT`.
-- The broadcaster holds every role with no delay. The script creates zETH and registers the attesters
-  through the `AccessManager`.
+- The broadcaster holds every role with no delay. The script creates zETH through the
+  `AccessManager`.
+- Off anvil no key is registered at deployment: each enclave's is, once it runs
+  (`backend/attester/scripts/register.sh`). A local chain has no enclave, so its registry takes a
+  document nothing signed.
+- `script/AddAttesterRegistry.s.sol` puts the registry in place under a ledger and a Verifier older
+  than it. Enclaves register first, and the admin's upgrade then turns both to it.
 - A broadcast writes every address to `deployments/<chainId>.json`.

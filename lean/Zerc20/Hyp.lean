@@ -66,7 +66,7 @@ def Action.calls (s : State) : Action → Set (List F)
   | .transact req w => JS.calls h req.pub w
   | .merge req ws => Merge.callsAlong h (req.z0 h E) ws
   | .rageExit req w => RE.calls h ⟨req.nf, E.chainId, req.index, 0⟩ w
-  | .proveRoot _ ws =>
+  | .proveRoot _ _ ws =>
     let old := s.ledger.rootState
     Root.callsAlong h ⟨old.index, old.chain, old.root⟩ ws
   | _ => ∅
@@ -76,7 +76,7 @@ def Action.shaCalls (s : State) : Action → Set (ℕ × List ℕ)
       chainCalls h 0 (req.nullifiers.map fun nf => [nf.val])
   | .rageExit req _ => chainCalls h req.prev req.commits
   | .checkpointBefore _ prev commits => chainCalls h prev commits
-  | .proveRoot _ ws =>
+  | .proveRoot _ _ ws =>
     let old := s.ledger.rootState
     Root.shaAlong h ⟨old.index, old.chain, old.root⟩ ws
   | _ => ∅

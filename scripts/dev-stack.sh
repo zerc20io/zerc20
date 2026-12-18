@@ -93,7 +93,9 @@ forge_deploy() {
   (cd contracts && forge script script/Deploy.s.sol --rpc-url "$ANVIL" "$@") >>"$LOGS/forge.log" 2>&1 ||
     fail "forge script Deploy.s.sol $*: $(tail -5 "$LOGS/forge.log")"
 }
-: >"$LOGS/forge.log"
+# the attestation validator's build, of a profile of its own, which the deployment reads
+(cd contracts && FOUNDRY_PROFILE=nitro forge build) >"$LOGS/forge.log" 2>&1 ||
+  fail "forge build of the nitro profile: $(tail -5 "$LOGS/forge.log")"
 forge_deploy --sig "bootstrapAnvil()"
 ASP_PUBLISHER=$(addr $ASP_KEY) ATTESTERS=$(addr $ATTESTER_KEY) GUARDIANS=$(addr $PROVER_KEY) DEPLOY_SALT="dev-stack" \
 DEV_ACCEPT_ALL_ROOTS=$(fast true false) DEV_ACCEPT_ALL_MERGES=$([ "$SKIP_MERGE_PROOF" = 1 ] && echo true || echo false) \
@@ -110,20 +112,20 @@ fresh_db dev_stack
 env DATABASE_URL="$PG/dev_stack" RPC_URLS="$ANVIL" LEDGER="$LEDGER" VERIFIER="$VERIFIER" START_BLOCK=0 REORG_DEPTH=2 \
   POLL_SECS="$(dev 1)" LISTEN=$IDX target/release/zerc20-indexer >"$LOGS/indexer.log" 2>&1 &
 pids+=($!)
-env RPC_URL="$ANVIL" LEDGER="$LEDGER" INDEXER_URL="http://$IDX" PRIVATE_KEY=$PROVER_KEY PROVE_SECS="$(dev 1)" DEV_SKIP_PROOF="$(fast 1 0)" \
-  target/release/zerc20-root-prover >"$LOGS/root-prover.log" 2>&1 &
+env RPC_URL="$ANVIL" LEDGER="$LEDGER" INDEXER_URL="http://$IDX" ATTESTER_URL=http://127.0.0.1:3502 PRIVATE_KEY=$PROVER_KEY \
+  PROVE_SECS="$(dev 1)" DEV_SKIP_PROOF="$(fast 1 0)" target/release/zerc20-root-prover >"$LOGS/root-prover.log" 2>&1 &
 pids+=($!)
 rm -rf "$LOGS/asp-data"
 env RPC_URL="$ANVIL" VERIFIER="$VERIFIER" INDEXER_URL="http://$IDX" PRIVATE_KEY=$ASP_KEY DEV_PASS_ALL=1 \
   DEV_REJECT="$(addr "$REJECTED_KEY")" SCREEN_DELAY_SECS="$(dev 0)" PUBLISH_SECS="$(dev 1)" DATA_DIR="$LOGS/asp-data" LISTEN=127.0.0.1:3501 target/release/zerc20-asp >"$LOGS/asp.log" 2>&1 &
 pids+=($!)
-env RPC_URL="$ANVIL" VERIFIER="$VERIFIER" INDEXER_URL="http://$IDX" DEV_SIGNING_KEY=$ATTESTER_KEY DEV_PASS_ALL=1 \
-  LISTEN=127.0.0.1:3502 target/release/zerc20-attester >"$LOGS/attester.log" 2>&1 &
+env RPC_URL="$ANVIL" REGISTRY="$(jq -r .attesterRegistry $D)" DEV_SIGNING_KEY=$ATTESTER_KEY LISTEN=127.0.0.1:3502 \
+  target/release/zerc20-attester >"$LOGS/attester.log" 2>&1 &
 pids+=($!)
 rm -f "$LOGS/fee-notes.jsonl" "$LOGS/registrations.jsonl"
 env RPC_URL="$ANVIL" VERIFIER="$VERIFIER" PRIVATE_KEY=$RELAYER_KEY TOKENS="$TOKENS" FEES="ETH=$RELAYER_FEE,USDC=$USDC_FEE" FEE_RECIPIENT="$(addr "$TREASURER_KEY")" \
   FEE_PUBLIC_KEY="$(PRIVATE_KEY=$TREASURER_KEY target/release/zerc20-treasurer wallet-key)" FEE_NOTES="$LOGS/fee-notes.jsonl" \
-  LISTEN=127.0.0.1:3503 target/release/zerc20-transact-relayer >"$LOGS/transact-relayer.log" 2>&1 &
+  DEV_PASS_ALL=1 LISTEN=127.0.0.1:3503 target/release/zerc20-transact-relayer >"$LOGS/transact-relayer.log" 2>&1 &
 pids+=($!)
 env RPC_URL="$ANVIL" DEPOSIT_ADDRESS_FACTORY="$(jq -r .depositAddressFactory $D)" PRIVATE_KEY=$DEPOSITOR_KEY TOKENS="$TOKENS" FEES="ETH=$RELAYER_FEE,USDC=$USDC_FEE" POLL_SECS="$(dev 1)" \
   FEE_RECIPIENT="$(addr "$TREASURER_KEY")" STORE="$LOGS/registrations.jsonl" LISTEN=127.0.0.1:3504 \
@@ -138,6 +140,7 @@ pids+=($!)
 # no Slack: what it would post goes to its log
 rm -rf "$LOGS/watcher-data" && mkdir "$LOGS/watcher-data"
 env CHAIN=local RPC_URL="$ANVIL" VERIFIER="$VERIFIER" INDEXER_URL="http://$IDX" ASP_URL=http://127.0.0.1:3501 \
+  ATTESTER_URL=http://127.0.0.1:3502 \
   DEPOSIT_ADDRESS_FACTORY="$(jq -r .depositAddressFactory $D)" START_BLOCK=0 REORG_DEPTH=2 DATA_DIR="$LOGS/watcher-data" \
   CHECK_SECS="$(dev 2)" WATCH_ADDRESSES="root-prover=$(addr $PROVER_KEY),asp=$(addr $ASP_KEY)" TOP_UP_TO=$TOP_UP_TO \
   target/release/zerc20-watcher >"$LOGS/watcher.log" 2>&1 &

@@ -1,5 +1,7 @@
 out/
+out-nitro/
 cache/
+cache-nitro/
 dependencies/
 broadcast/
 deployments/31337.json

@@ -1,0 +1,4 @@
+# What this commit's enclaves measure, as backend/eif.sh prints on any machine. CI builds them again whenever what they
+# are built from changes, and fails while a line here says otherwise: a change that moves a PCR0 changes this file.
+attester 17132e4c86273bb9f32bf6710368b96d1b62a650a4b9e26d0684e6ce7f5c2426703cccfd5c57647735f0d5710b695ab9
+merge-prover 984eb0244b25d88edb67ab00a4b13aba5d61b402c2221a1979f67f9b7788f569e77a76531ea3a90b8b0a0c8557c2e486

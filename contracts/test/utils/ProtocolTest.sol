@@ -2,7 +2,9 @@
 pragma solidity 0.8.37;
 
 import {Test} from "forge-std/Test.sol";
+import {NitroValidator} from "nitro-validator/NitroValidator.sol";
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
+import {AttesterRegistry} from "../../src/AttesterRegistry.sol";
 import {Blocklist} from "../../src/Blocklist.sol";
 import {CommitmentLedger} from "../../src/CommitmentLedger.sol";
 import {DepositAddressFactory} from "../../src/DepositAddress.sol";
@@ -15,13 +17,15 @@ import {Protocol} from "../../src/libs/Protocol.sol";
 import {RageExitGroth16Verifier} from "../../src/verifiers/generated/RageExitGroth16Verifier.sol";
 import {BURN_NULLIFIER, rageExitProof} from "../RageExitFixture.sol";
 import {AcceptAll} from "../mocks/AcceptAll.sol";
+import {DEV_PCR0, DevNitroValidator, devDocument} from "../mocks/DevNitroValidator.sol";
 import {CREATE3_FACTORY, CREATE3_FACTORY_CODE} from "../../script/Create3Factory.sol";
 import {ProtocolDeployer} from "../../script/ProtocolDeployer.sol";
 
 /// @dev The protocol as the contract tests use it. This contract owns every proxy and publishes ASP roots, zETH is
 ///      token 1, and AcceptAll stands in for every proof verifier but the rage exit one, which stays real so that the
-///      fixture proof is checked.
+///      fixture proof is checked. The registry takes documents nothing signed, and `attester` is registered with one.
 abstract contract ProtocolTest is Test, ProtocolDeployer {
+    AttesterRegistry registry;
     CommitmentLedger ledger;
     Verifier verifier;
     ZERC20Factory factory;
@@ -35,7 +39,7 @@ abstract contract ProtocolTest is Test, ProtocolDeployer {
     address attester;
     uint256 attesterKey;
 
-    // Mirrors of the Verifier's EIP-712 statement types, written out independently.
+    // Mirrors of the EIP-712 statement types an attester signs, written out independently.
     bytes32 constant TRANSACT_TYPEHASH = keccak256(
         "Transact(uint256 tokenId,uint256 chainId,uint256 commitmentRoot,uint256 aspRoot,uint256 nullifier0,"
         "uint256 nullifier1,uint256 withdrawRecipient,uint256 withdrawAmount,uint256 withdrawIntent,uint256 noteHash1,"
@@ -44,6 +48,12 @@ abstract contract ProtocolTest is Test, ProtocolDeployer {
     bytes32 constant MERGE_TYPEHASH = keccak256(
         "Merge(uint256 tokenId,uint256 chainId,uint256 commitmentRoot,uint256 aspRoot,uint256[] nullifiers,"
         "uint256 noteHash,uint256 fee,uint256 feeRecipient)"
+    );
+    bytes32 constant RAGE_EXIT_TYPEHASH =
+        keccak256("RageExit(uint256 nullifier,uint256 chainId,uint256 commitmentIndex,uint256 burnAddress)");
+    bytes32 constant ROOT_TRANSITION_TYPEHASH = keccak256(
+        "RootTransition(uint64 oldIndex,uint256 oldHashChain,uint256 oldRoot,uint64 newIndex,uint256 newHashChain,"
+        "uint256 newRoot)"
     );
 
     // The rage exit fixture: a real RageExit proof for the zkp/test-vectors burn address (sk 42, salt 2279, chain 1)
@@ -54,11 +64,16 @@ abstract contract ProtocolTest is Test, ProtocolDeployer {
         vm.etch(CREATE3_FACTORY, CREATE3_FACTORY_CODE);
         (deployer, deploySalt) = (address(this), "core");
         AcceptAll mock = new AcceptAll();
+        bytes[] memory images = new bytes[](1);
+        images[0] = DEV_PCR0;
         Core memory c = _deployCore(
             address(this),
             ProofVerifiers({joinSplit: mock, rageExit: new RageExitGroth16Verifier(), root: mock, merge: mock}),
-            address(this)
+            address(this),
+            NitroValidator(address(new DevNitroValidator())),
+            images
         );
+        registry = c.registry;
         blocklist = c.blocklist;
         ledger = c.ledger;
         verifier = c.verifier;
@@ -68,7 +83,7 @@ abstract contract ProtocolTest is Test, ProtocolDeployer {
         token = ZERC20(payable(factory.createToken(Protocol.NATIVE, "zEther", "zETH", 18)));
         verifier.publishAspRoot(1);
         (attester, attesterKey) = makeAddrAndKey("attester");
-        verifier.addAttester(attester);
+        registry.register(devDocument(attester), "", "");
     }
 
     // ---- accounts ------------------------------------------------------------------------------
@@ -96,10 +111,10 @@ abstract contract ProtocolTest is Test, ProtocolDeployer {
         bytes32 domain = keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
-                keccak256("zERC20 Verifier"),
+                keccak256("zERC20 Attester"),
                 keccak256("1"),
                 block.chainid,
-                address(verifier)
+                address(registry)
             )
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
@@ -194,8 +209,24 @@ abstract contract ProtocolTest is Test, ProtocolDeployer {
         token.commitNote(root);
         uint256 hc;
         (idx, hc) = ledger.reserveHashChain();
+        _prove(CommitmentLedger.RootState({index: idx, hashChain: hc, root: root}));
+    }
+
+    /// @dev The move from the ledger's root state to `next`, as the attester signs it.
+    function _rootAttestation(uint256 key, CommitmentLedger.RootState memory next)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return _attest(key, keccak256(abi.encode(ROOT_TRANSITION_TYPEHASH, ledger.rootState(), next)));
+    }
+
+    /// @dev Proves `next` with an empty proof and the attester's signature.
+    function _prove(CommitmentLedger.RootState memory next) internal {
         NovaDeciderProof memory p;
-        ledger.proveRootTransition(CommitmentLedger.RootState({index: idx, hashChain: hc, root: root}), p);
+        // read before the call, which a test may expect to revert
+        bytes memory attestation = _rootAttestation(attesterKey, next);
+        ledger.proveRootTransition(next, p, attestation);
     }
 
     function _spendAt(uint64 rootIndex, uint256 root, uint256 n0)
@@ -221,9 +252,10 @@ abstract contract ProtocolTest is Test, ProtocolDeployer {
         ];
     }
 
+    /// @dev The fixture's rage exit of `commits[0]`, attested as the deposit `commits.length` before `end`.
     function _rageExit(uint64 end, uint256 prev, uint256[4][] memory commits)
         internal
-        pure
+        view
         returns (Verifier.RageExitRequest memory r)
     {
         r.checkpointIndex = end;
@@ -231,6 +263,16 @@ abstract contract ProtocolTest is Test, ProtocolDeployer {
         r.commitments = commits;
         r.nullifier = BURN_NULLIFIER;
         r.proof = rageExitProof();
+        r.attestation = _rageExitAttestation(attesterKey, r);
+    }
+
+    function _rageExitAttestation(uint256 key, Verifier.RageExitRequest memory r) internal view returns (bytes memory) {
+        // a segment longer than `end` reverts in the ledger, before the attestation is read
+        uint256 index = r.commitments.length > r.checkpointIndex ? 0 : r.checkpointIndex - r.commitments.length;
+        return
+            _attest(
+                key, keccak256(abi.encode(RAGE_EXIT_TYPEHASH, r.nullifier, block.chainid, index, r.commitments[0][2]))
+            );
     }
 
     // ---- proxies -------------------------------------------------------------------------------

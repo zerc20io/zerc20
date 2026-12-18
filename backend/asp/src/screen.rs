@@ -116,7 +116,7 @@ async fn tick(app: &App, failures: &mut HashMap<Address, u32>) -> Result<()> {
             continue;
         };
         // Chainalysis answers, so this is no outage, and anyone can cause it with deposits and with withdrawals through
-        // the attester, which shares the key: counting it would let them time a fallback
+        // the transact relayer, which shares the key: counting it would let them time a fallback
         if e.is::<RateLimited>() {
             continue;
         }

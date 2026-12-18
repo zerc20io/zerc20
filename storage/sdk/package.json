@@ -41,8 +41,8 @@
     "@dfinity/pic": "0.25.0",
     "@types/node": "24.19.2",
     "typescript": "6.0.3",
-    "vite": "8.3.4",
-    "vitest": "4.1.11"
+    "vite": "8.3.8",
+    "vitest": "4.1.12"
   },
   "engines": {
     "node": ">=22.12"

@@ -1,6 +1,8 @@
-//! Submits `transact` and `merge` on behalf of users, for a flat fee per token.
+//! Submits `transact` and `merge` on behalf of users, for a flat fee per token, once a withdrawal's recipient passes
+//! screening.
 mod api;
 mod fee;
+mod screen;
 
 use alloy::primitives::{Address, U256};
 use alloy::providers::{DynProvider, Provider};
@@ -9,9 +11,10 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::Arc;
-use zerc20_common::contracts::IVerifier;
+use std::time::Duration;
+use zerc20_common::contracts::{IVerifier, ledger_and_blocklist};
 use zerc20_common::fields::{fr, u256};
-use zerc20_common::{AppendFile, Chain, Fees, Sender, each_chain, serve, whole_lines};
+use zerc20_common::{AppendFile, Chain, Chainalysis, Fees, Sender, each_chain, serve, whole_lines};
 use zerc20_zkp::ark_bn254::Fr;
 
 /// One line of the fee-notes file: what spending a fee note needs besides its owner's key. A note's line is written
@@ -34,6 +37,12 @@ pub struct App {
     /// `sender`'s, for reads.
     provider: DynProvider,
     verifier: Address,
+    /// The protocol's sanctions list, shared by every token: what decides once Chainalysis keeps failing.
+    blocklist: Address,
+    chainalysis: Chainalysis,
+    /// Every chain's, since they share one Chainalysis key.
+    quota: Arc<screen::Quota>,
+    fallback_after: Duration,
     chain_id: u64,
     /// Where the fees paid as withdrawals, and merges' fees, go.
     fee_recipient: Address,
@@ -60,13 +69,15 @@ impl App {
 #[tokio::main]
 async fn main() -> Result<()> {
     zerc20_common::init_logging()?;
-    each_chain(run).await
+    let quota = Arc::new(screen::Quota::new());
+    each_chain(move |c| run(c, quota.clone())).await
 }
 
-async fn run(c: Chain) -> Result<()> {
+async fn run(c: Chain, quota: Arc<screen::Quota>) -> Result<()> {
     let sender = Sender::new(&c.env("RPC_URL")?, &c.env("PRIVATE_KEY")?)?;
     let provider = sender.provider().clone();
     let verifier = c.contract(&provider, "VERIFIER").await?;
+    let (_, blocklist) = ledger_and_blocklist(&provider, verifier).await?;
     let chain_id = provider.get_chain_id().await?;
     let public_key: U256 = c
         .env("FEE_PUBLIC_KEY")?
@@ -91,6 +102,10 @@ async fn run(c: Chain) -> Result<()> {
         sender,
         provider,
         verifier,
+        blocklist,
+        chainalysis: Chainalysis::from_env(&c)?,
+        quota,
+        fallback_after: Duration::from_secs(c.env_u64("FALLBACK_SECS", 300)),
         chain_id,
         fee_recipient,
         public_key: fr(public_key),
@@ -108,6 +123,7 @@ async fn run(c: Chain) -> Result<()> {
     let listen = c.var("LISTEN").unwrap_or("127.0.0.1:8080".into());
     tokio::select! {
         r = app.fees.run() => r,
+        r = app.chainalysis.watch() => r,
         r = serve(&listen, api::router(app.clone())) => r,
     }
 }
