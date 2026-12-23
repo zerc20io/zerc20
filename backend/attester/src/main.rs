@@ -2,12 +2,18 @@
 //! decides nothing of what a signature vouches for, since anyone may run one beside an enclave of the same image:
 //! that is all checked inside. It only holds a request back while the chain would refuse the enclave's signature.
 mod api;
+mod fresh;
+mod slots;
 
 use alloy::primitives::Address;
 use alloy::providers::{DynProvider, Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use anyhow::{Result, anyhow};
+use axum::http::StatusCode;
+use fresh::Fresh;
 use parking_lot::Mutex;
+use serde_json::Value;
+use slots::Slots;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -20,12 +26,21 @@ const ENCLAVE_POLL: Duration = Duration::from_secs(10);
 /// How long the enclave may take over a request.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// An answer, or the error a client gets.
+pub type Answer<T> = Result<T, (StatusCode, String)>;
+
 pub struct App {
     chain: u64,
     /// The chain's `AttesterRegistry`, in whose domain the enclave signs.
     registry: Address,
     provider: DynProvider,
     enclave: Target,
+    /// Every chain's, as the enclave is.
+    slots: Arc<Slots>,
+    /// The enclave's keys and attestation document: every chain's too.
+    info: Fresh<Answer<Value>>,
+    /// Whether the registry holds the enclave's key.
+    held: Fresh<Answer<()>>,
     /// The enclave's key the registry was last seen to hold.
     registered: Mutex<Option<Address>>,
 }
@@ -65,11 +80,17 @@ async fn main() -> Result<()> {
     info!(
         "the enclave signs as {address}, once each chain's registry holds its attestation document"
     );
-    // one enclave signs for every chain
-    each_chain(move |c| run(c, enclave)).await
+    // one enclave signs for every chain, so they share its slots and its document
+    let (slots, info) = (Arc::new(Slots::default()), Fresh::default());
+    each_chain(move |c| run(c, enclave, slots.clone(), info.clone())).await
 }
 
-async fn run(c: Chain, enclave: Target) -> Result<()> {
+async fn run(
+    c: Chain,
+    enclave: Target,
+    slots: Arc<Slots>,
+    info: Fresh<Answer<Value>>,
+) -> Result<()> {
     let provider = ProviderBuilder::new()
         .connect_http(c.env("RPC_URL")?.parse()?)
         .erased();
@@ -81,6 +102,9 @@ async fn run(c: Chain, enclave: Target) -> Result<()> {
         registry,
         provider,
         enclave,
+        slots,
+        info,
+        held: Fresh::default(),
         registered: Mutex::default(),
     });
     info!("attesting on chain {chain} for the registry {registry}");

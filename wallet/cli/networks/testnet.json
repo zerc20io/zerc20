@@ -14,7 +14,7 @@
       "asp": "https://testnet-v2.zerc20.io/sepolia/asp",
       "attester": "https://testnet-v2.zerc20.io/sepolia/attester",
       "attesterTrust": {
-        "pcr0": "6e0a5520d15b64997767781e7c8f8f8ec5cc3d4fefee34ae2f0613b139881906a30082869352126caffcd2e45d46586b",
+        "pcr0": "17132e4c86273bb9f32bf6710368b96d1b62a650a4b9e26d0684e6ce7f5c2426703cccfd5c57647735f0d5710b695ab9",
         "rootSha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b"
       },
       "transactRelayer": "https://testnet-v2.zerc20.io/sepolia/transact-relayer",
@@ -41,7 +41,7 @@
       "asp": "https://testnet-v2.zerc20.io/base-sepolia/asp",
       "attester": "https://testnet-v2.zerc20.io/base-sepolia/attester",
       "attesterTrust": {
-        "pcr0": "6e0a5520d15b64997767781e7c8f8f8ec5cc3d4fefee34ae2f0613b139881906a30082869352126caffcd2e45d46586b",
+        "pcr0": "17132e4c86273bb9f32bf6710368b96d1b62a650a4b9e26d0684e6ce7f5c2426703cccfd5c57647735f0d5710b695ab9",
         "rootSha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b"
       },
       "transactRelayer": "https://testnet-v2.zerc20.io/base-sepolia/transact-relayer",
@@ -68,7 +68,7 @@
       "asp": "https://testnet-v2.zerc20.io/arbitrum-sepolia/asp",
       "attester": "https://testnet-v2.zerc20.io/arbitrum-sepolia/attester",
       "attesterTrust": {
-        "pcr0": "6e0a5520d15b64997767781e7c8f8f8ec5cc3d4fefee34ae2f0613b139881906a30082869352126caffcd2e45d46586b",
+        "pcr0": "17132e4c86273bb9f32bf6710368b96d1b62a650a4b9e26d0684e6ce7f5c2426703cccfd5c57647735f0d5710b695ab9",
         "rootSha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b"
       },
       "transactRelayer": "https://testnet-v2.zerc20.io/arbitrum-sepolia/transact-relayer",
@@ -95,7 +95,7 @@
       "asp": "https://testnet-v2.zerc20.io/bsc-testnet/asp",
       "attester": "https://testnet-v2.zerc20.io/bsc-testnet/attester",
       "attesterTrust": {
-        "pcr0": "6e0a5520d15b64997767781e7c8f8f8ec5cc3d4fefee34ae2f0613b139881906a30082869352126caffcd2e45d46586b",
+        "pcr0": "17132e4c86273bb9f32bf6710368b96d1b62a650a4b9e26d0684e6ce7f5c2426703cccfd5c57647735f0d5710b695ab9",
         "rootSha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b"
       },
       "transactRelayer": "https://testnet-v2.zerc20.io/bsc-testnet/transact-relayer",
@@ -122,7 +122,7 @@
       "asp": "https://testnet-v2.zerc20.io/polygon-amoy/asp",
       "attester": "https://testnet-v2.zerc20.io/polygon-amoy/attester",
       "attesterTrust": {
-        "pcr0": "6e0a5520d15b64997767781e7c8f8f8ec5cc3d4fefee34ae2f0613b139881906a30082869352126caffcd2e45d46586b",
+        "pcr0": "17132e4c86273bb9f32bf6710368b96d1b62a650a4b9e26d0684e6ce7f5c2426703cccfd5c57647735f0d5710b695ab9",
         "rootSha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b"
       },
       "transactRelayer": "https://testnet-v2.zerc20.io/polygon-amoy/transact-relayer",
@@ -151,7 +151,7 @@
   "mergeProver": {
     "url": "https://prover.testnet-v2.zerc20.io",
     "trust": {
-      "pcr0": "174d28202d136cf5d886b2c403577f1044d0cc58169dd3d8757e1604f187c7d1d21f8f9ebc6170a37dd2d6a272cbd684",
+      "pcr0": "984eb0244b25d88edb67ab00a4b13aba5d61b402c2221a1979f67f9b7788f569e77a76531ea3a90b8b0a0c8557c2e486",
       "rootSha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b"
     }
   }

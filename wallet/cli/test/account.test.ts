@@ -59,6 +59,20 @@ test('the networks that ship are the deployed ones: the committed contracts and 
   }
 });
 
+// The testnet runs what main builds, so a change that moves a PCR0 updates the testnet the CLI ships with it, and a CLI
+// published from main trusts the enclaves the testnet runs. The mainnet runs an older tag until its own release.
+test('the testnet that ships trusts the enclaves this commit builds', () => {
+  const built = new Map(
+    repo('backend/enclave/pcr0s')
+      .split('\n')
+      .filter((line) => line && !line.startsWith('#'))
+      .map((line) => line.split(' ') as [string, string]),
+  );
+  const network = loadNetwork('testnet');
+  for (const chain of network.chains) expect(chain.attesterTrust).toMatchObject({ pcr0: built.get('attester') });
+  expect(network.mergeProver?.trust).toMatchObject({ pcr0: built.get('merge-prover') });
+});
+
 test('the merge keys a prover fetches are of the setup the chains’ merge verifier is generated from', () => {
   const setup = /\(setup ([^)]*)\)/.exec(repo('contracts/src/verifiers/generated/MergeNovaVerifier.sol'))?.[1];
   expect(MERGE_KEYS.setup).toBe(setup);

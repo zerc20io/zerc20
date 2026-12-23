@@ -22,5 +22,7 @@ zerc20-common = { path = "../common" }
 zerc20-enclave = { path = "../enclave" }
 
 [dev-dependencies]
+# a paused clock, for what waits
+tokio = { version = "=1.53.3", features = ["test-util"] }
 # the end-to-end example builds the witnesses a wallet would
 zerc20-zkp = { path = "../../zkp" }

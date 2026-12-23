@@ -88,19 +88,28 @@ document and answers every request for a signature as unavailable, so that a wal
 chain would refuse. A registry takes a document for an hour after it is made, so one that leaked later registers
 nothing.
 
+**The host bounds what the enclave takes on.** One small enclave serves every chain, and running it out of memory
+costs its key: every chain is then without this attester until someone registers the next one. So the host lets in a
+few requests at once, fewer from any one client, and no witness larger than a wallet makes. The rest wait a moment and
+are then told to come back, which a wallet does by itself for all but a rage exit: that one its user starts again. A
+slot of its own keeps roots moving whatever the load. The attestation document, and whether the registry holds the key,
+are the same for everyone, so each is asked for once and served for a few seconds. The host tells clients
+apart by the `X-Forwarded-For` a proxy adds, so an attester open to others needs a proxy in front that sets it:
+without one, everyone shares the root prover's slot.
+
 **The enclave binary has no development path.** In development the host runs the same logic in
 its own process, over a loopback socket, with `DEV_SIGNING_KEY`. Nothing the host sends can switch
 a real enclave into it.
 
 ## API
 
-|                    |                                                                                                                                                                                      |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET /attestation` | `{publicKey, attestation, address}`: the key to seal witnesses to (32 bytes), a fresh NSM attestation document (base64, `null` in development), and the address the enclave signs as |
-| `POST /transact`   | `{statement, witness}` → `{attestation}`                                                                                                                                             |
-| `POST /merge`      | `{statement, witness}` → `{attestation}`                                                                                                                                             |
-| `POST /rage-exit`  | `{statement, witness}` → `{attestation}`                                                                                                                                             |
-| `POST /root`       | `{statement, witness}` → `{attestation}`; the witness is not sealed                                                                                                                  |
+|                    |                                                                                                                                                                                                     |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /attestation` | `{publicKey, attestation, address}`: the key to seal witnesses to (32 bytes), an NSM attestation document seconds old at most (base64, `null` in development), and the address the enclave signs as |
+| `POST /transact`   | `{statement, witness}` → `{attestation}`                                                                                                                                                            |
+| `POST /merge`      | `{statement, witness}` → `{attestation}`                                                                                                                                                            |
+| `POST /rage-exit`  | `{statement, witness}` → `{attestation}`                                                                                                                                                            |
+| `POST /root`       | `{statement, witness}` → `{attestation}`; the witness is not sealed                                                                                                                                 |
 
 - `statement` is `TransactSignals` (`{tokenId, chainId, commitmentRoot, aspRoot, nullifier0, …}`),
   `{tokenId, chainId, commitmentRoot, aspRoot, nullifiers, noteHash, fee, feeRecipient}`,
@@ -110,10 +119,10 @@ a real enclave into it.
   `AttesterRegistry` (`zERC20 Attester`, version 1).
 - The document's `public_key` is the key witnesses are sealed to, and its `user_data` the signing key's address.
 
-| status | meaning                                                     |
-| ------ | ----------------------------------------------------------- |
-| 400    | wrong chain, or a witness that does not prove the statement |
-| 503    | the enclave is unavailable                                  |
+| status | meaning                                                                                |
+| ------ | -------------------------------------------------------------------------------------- |
+| 400    | wrong chain, a request over the limits, or a witness that does not prove the statement |
+| 503    | the enclave is unavailable or busy: try again later                                    |
 
 **Witnesses.** Plaintext is JSON:
 
