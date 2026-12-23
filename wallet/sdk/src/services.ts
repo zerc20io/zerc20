@@ -2,7 +2,16 @@
 // see the public statement and a witness sealed to their enclave, the transact-relayer a finished request, whose
 // withdrawal recipient it screens, the deposit-relayer a burn address.
 
-import { type Address, type Hex, bytesToHex, getAddress, hexToBytes, toFunctionSelector, zeroAddress } from 'viem';
+import {
+  type Address,
+  type Hex,
+  bytesToHex,
+  getAddress,
+  hexToBytes,
+  numberToHex,
+  toFunctionSelector,
+  zeroAddress,
+} from 'viem';
 import { type Chain, type Referrer, type Refund, factoryArgs } from './chain.js';
 import { core } from './core.js';
 import { WalletError, fail } from './errors.js';
@@ -38,8 +47,8 @@ const post = <T>(chain: Chain, url: string, body: unknown, timeoutMs?: number) =
 const base64 = (s: string): Uint8Array => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 /** The key the attester's enclave opens witnesses with, once its attestation checks out. */
-export const attesterKey = (chain: Chain): Promise<Uint8Array> =>
-  enclaveKey(chain, `${chain.config.attester}/attestation`, chain.config.attesterTrust, 'attester');
+export const attesterKey = (chain: Chain, url = chain.config.attester): Promise<Uint8Array> =>
+  enclaveKey(chain, `${url}/attestation`, chain.config.attesterTrust, 'attester');
 
 /** The key an enclave (the attester's, the merge prover's) opens what is sealed to it with, from `url`, once its
  * attestation document checks out against `trust`; a local merge prover's, as it names it. */
@@ -109,21 +118,36 @@ export async function attest(
   }
 }
 
+/** Fails unless the attester at `url` signs for `chain`: its enclave checks out, and its host, asked to sign a statement
+ * with no witness, gets as far as the enclave, which refuses it. `invalid` where it serves another chain. */
+export async function checkAttester(chain: Chain, url: string): Promise<void> {
+  await attesterKey(chain, url);
+  const names = ['tokenId', 'commitmentRoot', 'aspRoot', 'nullifier0', 'nullifier1', 'withdrawRecipient'];
+  names.push('withdrawAmount', 'withdrawIntent', 'noteHash1', 'noteHash2');
+  const statement = { ...Object.fromEntries(names.map((n) => [n, '0x0'])), chainId: numberToHex(chain.chainId) };
+  const r = await post(chain, `${url}/transact`, { statement, witness: '0x' });
+  if (r.status === 400 && !String(r.body).startsWith('chainId is not')) return;
+  fail(r.status === 400 ? 'invalid' : 'unavailable', `attester: ${String(r.body)}`);
+}
+
 export interface RelayerFees {
+  /** Where it is asked. */
+  url: string;
+  chainId: number;
   relayer: Address;
   /** The relayer's note key, which owns its fee notes whatever their token. */
   publicKey: Hex;
   fees: Map<number, { fee: bigint }>;
 }
 
-export async function relayerFees(chain: Chain): Promise<RelayerFees> {
-  const r = await call<{ relayer: Address; publicKey: Hex; fees: Record<string, { fee: Hex }> }>(
+export async function relayerFees(chain: Chain, url = chain.config.transactRelayer): Promise<RelayerFees> {
+  const r = await call<{ chainId: number; relayer: Address; publicKey: Hex; fees: Record<string, { fee: Hex }> }>(
     chain,
-    `${chain.config.transactRelayer}/fee`,
+    `${url}/fee`,
   );
   if (typeof r.body === 'string') return fail('unavailable', `transact-relayer: ${r.body}`);
   const fees = new Map(Object.entries(r.body.fees).map(([t, f]) => [Number(t), { fee: BigInt(f.fee) }]));
-  return { relayer: r.body.relayer, publicKey: r.body.publicKey, fees };
+  return { url, chainId: r.body.chainId, relayer: r.body.relayer, publicKey: r.body.publicKey, fees };
 }
 
 export interface Relayed {
@@ -154,21 +178,22 @@ const STALE = ['UnprovedRoot(uint64,uint256)', 'UnacceptedAspRoot(uint256)', 'Un
   (e) => toFunctionSelector(e),
 );
 
-/** Has the relayer submit `request`. A 400 means the call reverts, which includes "already landed", or that the
+/** Has the relayer at `url` submit `request`. A 400 means the call reverts, which includes "already landed", or that the
  * relayer's screening refuses the withdrawal's recipient, which throws `recipient-refused`. */
 export const relay = (
   chain: Chain,
+  url: string,
   request: object,
   feeNote?: { value: bigint; salt: Hex },
-): Promise<Relayed | Reverted> =>
-  relayed<Relayed>(chain, `${chain.config.transactRelayer}/transact`, { request, feeNote });
+): Promise<Relayed | Reverted> => relayed<Relayed>(chain, `${url}/transact`, { request, feeNote });
 
-/** Has the relayer submit a merge's `request`, as `relay` does a JoinSplit's. Answers the merged note's index. */
+/** Has the relayer at `url` submit a merge's `request`, as `relay` does a JoinSplit's. Answers the merged note's index. */
 export const relayMerge = (
   chain: Chain,
+  url: string,
   request: object,
 ): Promise<{ txHash: Hex; block: number; noteIndex: number | null } | Reverted> =>
-  relayed(chain, `${chain.config.transactRelayer}/merge`, { request });
+  relayed(chain, `${url}/merge`, { request });
 
 async function relayed<T>(chain: Chain, url: string, body: object): Promise<T | Reverted> {
   // the relayer answers once mined, after fee bumping if need be. Without an answer it may have sent it all the same:

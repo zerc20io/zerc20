@@ -62,7 +62,7 @@ test("a recipient the relayer's screening refuses fails the relay for good; its 
   ] as const;
   for (const [status, body, code, later] of cases) {
     answer = new Response(body, { status });
-    const e = await relay(chain, {}).catch((e: unknown) => e);
+    const e = await relay(chain, config.transactRelayer, {}).catch((e: unknown) => e);
     expect(e).toMatchObject({ code, message: `transact-relayer: ${body}` });
     expect(e instanceof Later).toBe(later);
   }
@@ -89,7 +89,7 @@ test('a refused relay says whether an input is spent already, and whether a fres
   ] as const;
   for (const [body, told] of cases) {
     answer = new Response(body, { status: 400 });
-    expect(await relay(chain, {})).toEqual({ reverted: body, ...told });
+    expect(await relay(chain, config.transactRelayer, {})).toEqual({ reverted: body, ...told });
   }
 });
 

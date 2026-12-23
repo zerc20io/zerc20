@@ -444,6 +444,7 @@ test('a relay the relayer refuses goes again as it is after a wait, proved again
     outputs: [{ role: 'recipient' }, { role: 'change' }],
     statement: { nullifier0: '1', nullifier1: '2' },
     request: {},
+    relayer: 'https://planned.example',
     attempts: 0,
   } as unknown as Step;
   const op = {
@@ -461,6 +462,8 @@ test('a relay the relayer refuses goes again as it is after a wait, proved again
     expect(e).toMatchObject({ code: 'unavailable', message: `transact-relayer: ${answer}` });
     expect([step.stage, step.attempts, relays.length]).toEqual(['attested', attempts, attempts]);
   }
+  // at the relayer its fee pays, whatever relayer the wallet asks by now
+  expect(new Set(relays)).toEqual(new Set(['https://planned.example/transact']));
   // a root an emergency took back (UnprovedRoot): only a proof against another root passes, made at once
   answer = 'server returned an error response: error code 3: execution reverted, data: "0xb8c643030001"';
   await advanceSpend(ctx, op);

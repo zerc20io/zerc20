@@ -47,6 +47,12 @@ export interface ChainConfig {
   nativeCurrency?: { name: string; symbol: string };
 }
 
+/** The servers of a chain that a wallet's user may name in place of the network's. None can take funds: an attester
+ * opens a witness only in an enclave `attesterTrust` names, a relayer sends only what the wallet signed, for the fee
+ * the user saw. An indexer can keep things from the wallet, or show it things that are not so. The deposit relayer is
+ * not one: an address it handed out pays its fee to it alone, and only it watches that address. */
+export type Servers = Pick<ChainConfig, 'indexer' | 'attester' | 'transactRelayer'>;
+
 export interface Network {
   name: string;
   chains: ChainConfig[];

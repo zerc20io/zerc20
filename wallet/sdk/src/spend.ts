@@ -70,6 +70,9 @@ export interface Step {
   /** Relays the relayer refused with no sign of it on chain: relayed again a few times, a wait apart, or proved again
    * first where a fresh proof passes (`Reverted.stale`), then failed. */
   attempts: number;
+  /** The relayer its fee pays, which alone relays it, whatever relayer the wallet asks since. Absent from a step saved
+   * without it. */
+  relayer?: string;
   /** Once relayed: the block the relayer saw it mined in. */
   relayedBlock?: number;
   /** The indexer's nullifier count once it is past that block, or just after a relay that reverted on an input spent
@@ -94,6 +97,8 @@ export interface MergeStep {
   /** Paid publicly to `feeRecipient`, the relayer, grossed up for the protocol's cut. */
   fee: bigint;
   feeRecipient: Address;
+  /** Where that relayer is asked, as a JoinSplit's. */
+  relayer?: string;
   stage: 'planned' | 'noted' | 'attested' | 'proving' | 'proved' | 'relayed';
   /** Only until the prover has it: it holds the inputs' openings. */
   witness?: string;
@@ -359,7 +364,7 @@ export async function planStep(ctx: Ctx, op: SpendOperation): Promise<Step | Mer
   const c = chainCtx(ctx, op.chainId);
   const root = (await c.indexer.status()).latestRoot;
   const all = coins(ctx, op.chainId, op.tokenId, root?.size ?? 0);
-  const { relayer, publicKey: relayerKey, fees } = await relayerFees(c.chain);
+  const { url, relayer, publicKey: relayerKey, fees } = await relayerFees(c.chain);
   const fee = fees.get(op.tokenId)?.fee ?? fail('unavailable', `the relayer does not relay token ${op.tokenId}`);
   const self = owner(ctx)!.publicKey;
   const out = (publicKey: Hex, value: bigint, role: Output['role'], salt: Hex = fresh()): Output => ({
@@ -395,6 +400,7 @@ export async function planStep(ctx: Ctx, op: SpendOperation): Promise<Step | Mer
       output: out(self, total - gross, 'change'),
       fee: gross,
       feeRecipient: relayer,
+      relayer: url,
       stage: 'planned',
       attempts: 0,
     };
@@ -425,6 +431,7 @@ export async function planStep(ctx: Ctx, op: SpendOperation): Promise<Step | Mer
       outputs: [out(relayerKey, fee, 'relayer'), change],
       withdraw: { recipient: data.to.address, amount: withdrawn, unwrap: data.to.unwrap },
       entropy: fresh(),
+      relayer: url,
       stage: 'planned',
       attempts: 0,
     };
@@ -436,6 +443,7 @@ export async function planStep(ctx: Ctx, op: SpendOperation): Promise<Step | Mer
       outputs: [recipient, change],
       withdraw: { recipient: relayer, amount: withdrawn },
       entropy: fresh(),
+      relayer: url,
       stage: 'planned',
       attempts: 0,
     };
@@ -898,6 +906,7 @@ export async function advanceSpend(ctx: Ctx, op: SpendOperation): Promise<void> 
     const relayerOut = step.outputs.find((o) => o.role === 'relayer');
     const result = await relay(
       c.chain,
+      step.relayer ?? c.config.transactRelayer,
       step.request!,
       relayerOut ? { value: relayerOut.value, salt: relayerOut.salt } : undefined,
     );
@@ -1050,7 +1059,7 @@ async function advanceMerge(ctx: Ctx, op: SpendOperation, step: MergeStep): Prom
     await ctx.save();
   }
   if (step.stage === 'proved') {
-    const result = await relayMerge(c.chain, step.request!);
+    const result = await relayMerge(c.chain, step.relayer ?? c.config.transactRelayer, step.request!);
     if ('reverted' in result) {
       if (await inputsSpent(ctx, op, step)) {
         step.relayedAt = (await c.indexer.status()).nullifiers;

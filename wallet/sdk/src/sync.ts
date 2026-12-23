@@ -23,7 +23,15 @@ import { type ChainCtx, type Ctx, chainCtx, chainState, owner, refundSigner } fr
 import { burnAddress, core } from './core.js';
 import { type Hit, type Watch, scan } from './scan.js';
 import { type Asp, type AspStatus, type Indexer, PAGE } from './servers.js';
-import type { DepositAddressArgs, DepositRecord, NoteReceipt, NoteRecord, Position, Sample } from './state.js';
+import type {
+  ChainState,
+  DepositAddressArgs,
+  DepositRecord,
+  NoteReceipt,
+  NoteRecord,
+  Position,
+  Sample,
+} from './state.js';
 
 /** The ledger's log of each commitment, found by its index (`contracts/src/CommitmentLedger.sol`). */
 const committedEvent = parseAbiItem('event Committed(uint64 indexed index, uint256[4] fields)');
@@ -477,12 +485,31 @@ function waiting(ctx: Ctx, chainId: bigint, now: number): boolean {
   );
 }
 
+/** Before chain `s` is read from another indexer than the last: what is still looked for is looked for from the start, as
+ * the last one may have left it out, or told counts that are not so. What it showed stays.
+ * ponytail: a spend that an indexer made up stays too; clearing the saved state reads everything again */
+function readAgain(ctx: Ctx, s: ChainState, indexer: string): void {
+  if (s.indexer !== undefined && s.indexer !== indexer) {
+    s.samples = [];
+    const { notes, deposits, sent } = ctx.state;
+    const watches = [
+      ...notes.filter((n) => n.chainId === s.chainId).flatMap((n) => [n.watch, ...n.found.map((f) => f.nullifier)]),
+      ...[...deposits, ...sent]
+        .filter((d) => d.chainId === s.chainId)
+        .flatMap((d) => [...d.watches.map((w) => w.watch), ...d.found.map((f) => f.nullifier)]),
+    ];
+    for (const w of watches) if (w) w.from = w.scannedTo = 0;
+  }
+  s.indexer = indexer;
+}
+
 /** One chain: new tags, deposit details, nullifiers, then the ASP's decisions. What it finds counts once it has looked
  * for its spend: until then, a note or deposit spent long ago (found again on a new device, or spent by another one)
  * would add to the balance, also where the sync fails before. */
 async function syncChain(ctx: Ctx, c: ChainCtx, tokens: number[]): Promise<void> {
   const chainId = c.config.chainId;
   const s = chainState(ctx, chainId);
+  readAgain(ctx, s, c.indexer.url);
   const status = await c.indexer.status();
   const now = Date.now();
   const last = s.samples.at(-1);
@@ -819,7 +846,8 @@ export async function syncAll(ctx: Ctx): Promise<unknown[]> {
   await Promise.all(
     ctx.chains
       .filter((c) => tokens.has(c.config.chainId))
-      .map((c) => kept(syncChain(ctx, c, tokens.get(c.config.chainId)!))),
+      // a copy, so that it reads one indexer to its end, whatever the wallet is set to meanwhile
+      .map((c) => kept(syncChain(ctx, { ...c }, tokens.get(c.config.chainId)!))),
   );
   await ctx.save();
   return errors;

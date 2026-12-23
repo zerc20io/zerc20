@@ -32,6 +32,7 @@ export {
   type Circuit,
   type Network,
   type ProverTrust,
+  type Servers,
   NITRO_ROOT_SHA256,
   checkNetwork,
   networkFromJson,

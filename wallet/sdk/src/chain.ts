@@ -37,6 +37,7 @@ export const verifierAbi = parseAbi([
 export const ledgerAbi = parseAbi([
   'function provedRoots(uint64 index, uint256 root) view returns (bool)',
   'function bound() view returns (uint64)',
+  'function nextIndex() view returns (uint64)',
   'function hashChainAt(uint64 index) view returns (uint256, bool)',
   'function reserveHashChain() returns (uint64 index, uint256 checkpoint)',
   'function verifySegment(uint64 end, uint256 prev, uint256[4][] commits) view returns (uint64 start)',
@@ -247,7 +248,8 @@ export class Chain {
   #tokens: Token[] = [];
 
   constructor(
-    readonly config: ChainConfig,
+    /** Its servers change as the wallet is set to others (`Wallet.setServers`). */
+    public config: ChainConfig,
     reach: Reach = {},
   ) {
     this.transport = reach.transport?.(config) ?? rpcTransport(config.rpcUrls);
@@ -312,6 +314,12 @@ export class Chain {
   /** `2^64 - 1`, unless the ledger is in an emergency: then it accepts no root above it, and proves none. */
   async bound(): Promise<bigint> {
     return this.client.readContract({ address: await this.ledger(), abi: ledgerAbi, functionName: 'bound' });
+  }
+
+  /** How many commitments the ledger holds. */
+  async commitments(): Promise<number> {
+    const next = { address: await this.ledger(), abi: ledgerAbi, functionName: 'nextIndex' } as const;
+    return Number(await this.client.readContract(next));
   }
 
   async latestAspRoot(): Promise<Hex> {

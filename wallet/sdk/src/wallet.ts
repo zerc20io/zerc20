@@ -58,11 +58,11 @@ import {
 } from './context.js';
 import { burnAddressFor, core, initCore } from './core.js';
 import { type ErrorCode, WalletError, fail, failsOperation, guard } from './errors.js';
-import { type Network, checkNetwork } from './network.js';
+import { type Network, type Servers, checkNetwork } from './network.js';
 import { preload } from './prove.js';
 import { Asp, Indexer, type IndexerStatus, PAGE } from './servers.js';
 import { type Route, flushDepositAddress, rageExit, refundDepositAddress } from './rageExit.js';
-import { LATER_MS, Later, Relaying, registerDeposit, relayerFees, rewatchDeposit } from './services.js';
+import { LATER_MS, Later, Relaying, checkAttester, registerDeposit, relayerFees, rewatchDeposit } from './services.js';
 import {
   type Destination,
   type MergeStep,
@@ -643,6 +643,41 @@ export class Wallet {
       }),
     );
     return errors;
+  }
+
+  /** Has the wallet ask `servers` on `chainId` from now on. Refused as `open` refuses a network. A payment under way ends
+   * with the relayer its fee pays, and the next sync looks in another indexer for all that is still looked for. */
+  setServers(chainId: bigint, { indexer, attester, transactRelayer }: Servers): void {
+    const c = chainCtx(this.#ctx, chainId);
+    const config = { ...c.config, indexer, attester, transactRelayer };
+    checkNetwork({ ...this.#ctx.network, chains: [config] });
+    c.config = c.chain.config = config;
+    if (c.indexer.url !== indexer) c.indexer = new Indexer(indexer, c.chain.fetch);
+  }
+
+  /** Fails unless the server at `url` would serve this wallet on `chainId`, to ask before `setServers`: `invalid` where it
+   * is another chain's, `attester-unverified` where it is no enclave the network trusts, and `unavailable` where it does
+   * not answer as such a server, or is an indexer behind the chain. */
+  async checkServer(chainId: bigint, kind: keyof Servers, url: string): Promise<void> {
+    const { chain } = chainCtx(this.#ctx, chainId);
+    if (kind === 'attester') return checkAttester(chain, url);
+    if (kind === 'transactRelayer') {
+      const r = await relayerFees(chain, url);
+      if (r.chainId !== Number(chainId)) fail('invalid', `the relayer is chain ${r.chainId}'s`);
+      return;
+    }
+    const indexer = new Indexer(url, chain.fetch);
+    // asked again for a moment: either may have a commitment or a root the other has yet to see
+    for (const until = Date.now() + CHECKED_MS; ; await new Promise((r) => setTimeout(r, 1_000))) {
+      const [status, commitments] = await Promise.all([indexer.status(), chain.commitments()]);
+      const root = status.latestRoot;
+      // the roots are the chain's own ledger's, which no other chain's indexer derives
+      const ours = !root || (await chain.provedRoot(root.size, root.root));
+      if (ours && status.commitments >= commitments) return;
+      if (Date.now() < until) continue;
+      if (!ours) fail('invalid', "the indexer's roots are not the chain's");
+      fail('unavailable', `the indexer has ${status.commitments} of ${commitments} commitments`);
+    }
   }
 
   /** Catches up: new notes, deposits, spends and roots, then advances every operation in flight. A chain or server that
@@ -1804,6 +1839,9 @@ function recipientOf(
     fail('invalid', 'the receive code is for another token');
   return { kind: 'code', code: to.trim(), burnAddress: bytesToHex(code.burnAddress) };
 }
+
+/** How long an indexer that is checked (`checkServer`) has to show that it is with the chain: someone waits on it. */
+const CHECKED_MS = 8_000;
 
 /** Each chain of `network`, with its servers, reached as `reach` says. */
 const chainsOf = (network: Network, reach: Reach): ChainCtx[] =>

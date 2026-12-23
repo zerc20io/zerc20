@@ -156,6 +156,8 @@ export interface ChainState {
   samples: Sample[];
   /** The next burn address index, per token. */
   burnNext: Record<number, number>;
+  /** The indexer the records here were last read from. */
+  indexer?: string;
   /** The chain's tokens as last read: what the records here name by id, kept so that they still show while the chain's
    * RPCs do not answer. */
   tokens?: Token[];
